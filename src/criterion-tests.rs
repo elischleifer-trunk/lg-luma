@@ -17,6 +17,7 @@ fn film(id: &str, title: &str) -> Film {
         )),
         tmdb: None,
         image: format!("https://img.jwplayer.com/v1/media/{id}/images/regalia_16x9.webp"),
+        kind: Kind::Film,
     }
 }
 
@@ -24,11 +25,13 @@ fn rows(sizes: &[usize]) -> Vec<Row> {
     sizes
         .iter()
         .enumerate()
-        .map(|(r, &n)| Row {
-            title: format!("Row {r}"),
-            films: (0..n)
-                .map(|c| film(&format!("film{r}x{c:02}"), &format!("Film {r} {c}")))
-                .collect(),
+        .map(|(r, &n)| {
+            Row::new(
+                format!("Row {r}"),
+                (0..n)
+                    .map(|c| film(&format!("film{r}x{c:02}"), &format!("Film {r} {c}")))
+                    .collect(),
+            )
         })
         .collect()
 }
@@ -59,10 +62,56 @@ fn cache(name: &str) -> DiskCache {
 fn the_home_page_gives_its_film_rows_in_order() {
     let rows = parse(PAGE);
     let titles: Vec<_> = rows.iter().map(|row| row.title.as_str()).collect();
-    // The hero carousel has no heading and Featured Collections has no films.
-    assert_eq!(titles, ["Popular Movies", "Leaving November 30"]);
-    let popular = &rows[0].films;
-    assert_eq!(popular.len(), 10);
+    // The hero has no heading of its own.
+    assert_eq!(
+        titles,
+        [
+            "",
+            "Popular Movies",
+            "Leaving November 30",
+            "Featured Collections"
+        ]
+    );
+    // The hero: one card for what it features, with the Channel's words about it.
+    let hero = &rows[0];
+    assert_eq!(hero.shape, Shape::Hero);
+    assert!(hero.text.starts_with("The Hollywood icon"));
+    assert_eq!(
+        hero.films,
+        [Film {
+            id: "lWUAMRZo".into(),
+            title: "Starring Gene Tierney".into(),
+            year: String::new(),
+            length: String::new(),
+            link: Some(
+                "https://www.criterionchannel.com/collections/lWUAMRZo/starring-gene-tierney"
+                    .into()
+            ),
+            tmdb: None,
+            image: "https://cc.criterion.com/uploads/storyBlocks/493/thumbnails/S_TIERNEY_GENE_collection_hero_wide_1920x0.webp".into(),
+            kind: Kind::Page,
+        }]
+    );
+    let popular = &rows[1].films;
+    // Ten films, then "See more": the category the row is drawn from.
+    assert_eq!(popular.len(), 11);
+    assert_eq!(
+        (popular[10].kind, popular[10].link.as_deref()),
+        (
+            Kind::Page,
+            Some("https://www.criterionchannel.com/categories/QGtQj94z/popular-now")
+        )
+    );
+    // Collections are cards too, with how many films they hold.
+    let collection = &rows[3].films[0];
+    assert_eq!(
+        (
+            collection.kind,
+            collection.title.as_str(),
+            collection.year.as_str()
+        ),
+        (Kind::Page, "Starring Gene Tierney", "10 Films")
+    );
     assert_eq!(
         popular[1],
         Film {
@@ -73,6 +122,7 @@ fn the_home_page_gives_its_film_rows_in_order() {
             link: Some("https://www.criterionchannel.com/films/oZkRW7X1/laura".into()),
             tmdb: None,
             image: "https://img.jwplayer.com/v1/media/oZkRW7X1/images/regalia_16x9.webp?fallback=default_16x9&width=480".into(),
+            kind: Kind::Film,
         }
     );
     assert_eq!(popular[1].details(), "1944 · 1 hr 28 min");
@@ -85,9 +135,86 @@ fn the_home_page_gives_its_film_rows_in_order() {
     }
 }
 
+fn collection_page(films: &[(&str, &str)]) -> String {
+    let cards: String = films
+        .iter()
+        .map(|(id, title)| {
+            format!(
+                r#"<li><a href="/films/{id}/a-film"></a><h3 id="playlist-card-title-{id}">{title}</h3></li>"#
+            )
+        })
+        .collect();
+    format!(r#"<h1>Collection</h1><section><ul class="x_grid">{cards}</ul></section>"#)
+}
+
+#[test]
+fn featured_collections_follow_the_home_pages_rows() {
+    let featured = featured(&parse(PAGE));
+    assert_eq!(
+        featured[0],
+        Collection {
+            title: "Starring Gene Tierney".into(),
+            link: "https://www.criterionchannel.com/collections/lWUAMRZo/starring-gene-tierney"
+                .into(),
+        }
+    );
+    assert!(featured.len() > 12 && featured.len() < COLLECTION_LIMIT);
+    let asked = std::sync::Mutex::new(Vec::new());
+    let get = |url: &str| {
+        asked.lock().unwrap().push(url.to_owned());
+        match url {
+            "https://www.criterionchannel.com/" => Ok(PAGE.to_owned()),
+            url if url == featured[1].link => Err("HTTP 503".into()),
+            url if url == featured[2].link => Ok(collection_page(&[("only1234", "Alone")])),
+            _ => Ok(collection_page(&[
+                ("abcd1234", "First"),
+                ("efgh5678", "Second"),
+            ])),
+        }
+    };
+    let refresh = channel_rows(&get).unwrap();
+    // A collection whose page failed is missing: the rows are read again next visit.
+    assert!(!refresh.complete);
+    let rows = refresh.rows;
+    let titles: Vec<_> = rows.iter().map(|row| row.title.as_str()).collect();
+    // The page's own rows first; a collection that fails or holds one film gives no row.
+    assert_eq!(
+        titles[..6],
+        [
+            "",
+            "Popular Movies",
+            "Leaving November 30",
+            "Featured Collections",
+            "Starring Gene Tierney",
+            featured[3].title.as_str()
+        ]
+    );
+    // Every featured collection is read.
+    assert_eq!(rows.len(), 4 + featured.len() - 2);
+    assert_eq!(asked.lock().unwrap().len(), 1 + featured.len());
+    assert_eq!(rows[4].films[1].title, "Second");
+
+    // A collection the home page already shows as a row is not read again.
+    let home = format!(
+        r#"{PAGE}<section><h2>starring gene tierney</h2>{}</section>"#,
+        collection_page(&[("ijkl9012", "Laura"), ("mnop3456", "Whirlpool")])
+            .replace("<section>", "")
+            .replace("</section>", "")
+    );
+    let get = |url: &str| match url {
+        "https://www.criterionchannel.com/" => Ok(home.clone()),
+        url if url == featured[0].link => panic!("read a collection that is already a row"),
+        _ => Err("offline".into()),
+    };
+    let refresh = channel_rows(&get).unwrap();
+    assert_eq!((refresh.rows.len(), refresh.complete), (5, false));
+    assert!(channel_rows(&|_| Ok("<html>Service unavailable</html>".into())).is_err());
+    assert!(channel_rows(&|_| Err("offline".into())).is_err());
+}
+
 #[test]
 fn card_markup_is_read_defensively() {
-    let html = r#"<section><h2 class="a_title">Noir &amp; Neo&#x2d;Noir</h2>
+    let html = r#"<section><h2 class="a_title">Noir &amp; Neo&#x2d;Noir</h2><ul class="x_rail">
         <li><a href="/films/abcd1234/people-s-hero"></a>
             <h3 id="playlist-card-title-abcd1234">People&#x27;s   Hero</h3>
             <span class="z_metaLeft">1988</span></li>
@@ -97,8 +224,11 @@ fn card_markup_is_read_defensively() {
         <li><a href="/films/ijkl9012/untitled"></a></li>
         <li><a href="/films/mnop3456/m"></a><h3 id="playlist-card-title-mnop3456">M</h3>
             <span class="z_metaRight">1 hr 39 min</span></li>
-        </section><section><h2>One film</h2><a href="/films/qrst7890/x"></a>
-        <h3 id="playlist-card-title-qrst7890">X</h3></section>"#;
+        </ul></section><section><h2>One film</h2><ul class="x_rail"><li><a href="/films/qrst7890/x"></a>
+        <h3 id="playlist-card-title-qrst7890">X</h3></li></ul></section>
+        <section><h2>Not a list of cards</h2><ul class="x_menu"><li><a href="/films/uvwx1234/y"></a>
+        <h3 id="playlist-card-title-uvwx1234">Y</h3></li><li><a href="/films/yzab5678/z"></a>
+        <h3 id="playlist-card-title-yzab5678">Z</h3></li></ul></section>"#;
     let rows = parse(html);
     assert_eq!(rows.len(), 1, "a row of one is not a row");
     assert_eq!(rows[0].title, "Noir & Neo-Noir");
@@ -125,7 +255,7 @@ fn card_markup_is_read_defensively() {
 fn the_catalog_uses_a_fresh_copy_and_shows_an_old_one_while_reloading() {
     let cache = cache("load");
     let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-    let page = || Ok(parse(PAGE));
+    let page = || Ok(parse(PAGE).into());
     let offline = || Err("offline".to_owned());
 
     // Nothing stored and no network: an error.
@@ -133,7 +263,7 @@ fn the_catalog_uses_a_fresh_copy_and_shows_an_old_one_while_reloading() {
     assert!(matches!(&replies[..], [Reply { rows: Err(_), .. }]));
 
     let replies = load(&cache, &page, now);
-    assert!(matches!(&replies[..], [Reply { rows: Ok(rows), stale: false }] if rows.len() == 2));
+    assert!(matches!(&replies[..], [Reply { rows: Ok(rows), stale: false }] if rows.len() == 4));
     // Fresh: from disk, without the network.
     let replies = load(&cache, &offline, now + Duration::from_secs(3600));
     assert!(matches!(
@@ -220,6 +350,7 @@ fn tmdb_lists_the_channels_films_by_its_provider_id() {
             link: None,
             tmdb: Some(406),
             image: "https://image.tmdb.org/t/p/w780/b406.jpg".into(),
+            kind: Kind::Film,
         }
     );
     assert_eq!(rows[0].films.len(), 2);
@@ -245,8 +376,8 @@ struct Fixed(
 );
 
 impl Source for Fixed {
-    fn rows(&self) -> Result<Vec<Row>, String> {
-        Ok(rows(&[2]))
+    fn rows(&self) -> Result<Refresh, String> {
+        Ok(rows(&[2]).into())
     }
     fn link(&self, _: u64) -> Option<Result<Option<String>, String>> {
         *self.1.lock().unwrap() += 1;
@@ -792,6 +923,7 @@ fn listed(id: u64, title: &str, original: &str, popularity: f64) -> Listed {
             link: None,
             tmdb: Some(id),
             image: format!("https://image.tmdb.org/t/p/w780/b{id}.jpg"),
+            kind: Kind::Film,
         },
         original: original.into(),
         popularity,
@@ -1548,4 +1680,299 @@ fn a_result_without_a_still_shows_its_title_and_fetches_nothing() {
         .map(|(_, requests)| requests)
         .unwrap_or_default();
     assert!(requests.is_empty(), "no backdrop to fetch");
+}
+
+/// A page as the Channel writes them: a rail of posters with a "See more", tiles, a category's
+/// description and its grid of films.
+const CATEGORY: &str = r#"<h1 class="x_title">Noir &amp; Shadows</h1>
+    <section><p class="x_description x_more">Dark <b>streets</b> at night.</p></section>
+    <section><h2>Fresh</h2><a href="/categories/abcd1234/fresh">See more</a>
+    <div style="--cards-per-view-desktop:5;--card-aspect-ratio:150"><ul class="x_rail">
+      <li><a href="/films/film0001/one"></a><h3 id="playlist-card-title-film0001">One</h3></li>
+      <li><a href="/series/seri0001/a-series"></a><h3 id="playlist-card-title-seri0001">Series</h3></li>
+      <li><a href="/films/film0002/two"></a><h3 id="playlist-card-title-film0002">Two</h3></li>
+    </ul></div></section>
+    <section><div style="--card-aspect-ratio:100"><ul class="x_rail">
+      <li><a href="/discover/shorts"><img alt="Short Films" data-src="https://cc.criterion.com/uploads/storyBlocks/7/thumbnails/Shorts_square_1024x0.webp"/></a></li>
+      <li><a href="/new"><img alt="Newly Added" data-src="https://evil.example/x_1024x0.webp"/></a></li>
+      <li><a href="https://www.criterionchannel.com/subscribe"><img alt="Subscribe"/></a></li>
+    </ul></div></section>
+    <ul class="x_grid">
+      <li><a href="/films/film0003/three"></a><h3 id="playlist-card-title-film0003">Three</h3></li>
+      <li><a href="/films/film0004/four"></a><h3 id="playlist-card-title-film0004">Four</h3></li>
+      <li><a href="/films/film0005/five"></a><h3 id="playlist-card-title-film0005">Five</h3></li>
+      <li><a href="/films/film0006/six"></a><h3 id="playlist-card-title-film0006">Six</h3></li>
+      <li><a href="/films/film0007/seven"></a><h3 id="playlist-card-title-film0007">Seven</h3></li>
+    </ul>"#;
+
+#[test]
+fn a_page_gives_rows_in_the_channels_shapes() {
+    let listing = parse_page(CATEGORY);
+    assert_eq!(listing.title, "Noir & Shadows");
+    assert_eq!(listing.text, "Dark streets at night.");
+    let rows: Vec<_> = listing
+        .rows
+        .iter()
+        .map(|row| {
+            let ids: Vec<_> = row.films.iter().map(|film| film.id.as_str()).collect();
+            (row.title.as_str(), row.shape, ids)
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            // Posters, without the series, then the page the heading links to.
+            (
+                "Fresh",
+                Shape::Poster,
+                vec!["film0001", "film0002", "more-abcd1234"]
+            ),
+            // Tiles with no heading of their own; the link off the Channel is no card.
+            ("Browse", Shape::Square, vec!["discover-shorts", "new"]),
+            // A grid of films wraps four to a row.
+            (
+                "",
+                Shape::Wide,
+                vec!["film0003", "film0004", "film0005", "film0006"]
+            ),
+            ("", Shape::Wide, vec!["film0007"]),
+        ]
+    );
+    let poster = &listing.rows[0].films[0];
+    assert!(poster.image.contains("/film0001/images/default_2x3.webp"));
+    let tiles = &listing.rows[1].films;
+    assert_eq!(
+        (tiles[0].title.as_str(), tiles[0].image.as_str()),
+        (
+            "Short Films",
+            "https://cc.criterion.com/uploads/storyBlocks/7/thumbnails/Shorts_square_640x0.webp"
+        )
+    );
+    // Artwork from anywhere but the Channel's own hosts is not fetched.
+    assert!(tiles[1].image.starts_with("https://img.jwplayer.com/"));
+    for (link, expected) in [
+        ("https://www.criterionchannel.com/new", true),
+        ("https://www.criterionchannel.com/discover/shorts", true),
+        (
+            "https://www.criterionchannel.com/collections/abcd1234/noir",
+            true,
+        ),
+        (
+            "https://www.criterionchannel.com/films/abcd1234/noir",
+            false,
+        ),
+        ("https://www.criterionchannel.com/subscribe", false),
+        ("https://www.criterionchannel.com.evil.example/new", false),
+        ("/new", false),
+    ] {
+        assert_eq!(opens(link), expected, "{link}");
+    }
+}
+
+fn page_card(id: &str, title: &str) -> Film {
+    Film {
+        link: Some(format!(
+            "https://www.criterionchannel.com/collections/{id}/a-collection"
+        )),
+        kind: Kind::Page,
+        year: "5 Films".into(),
+        ..film(id, title)
+    }
+}
+
+/// The screen on rows whose first card of the second row is a collection.
+fn with_a_collection() -> State {
+    let mut state = opened(&[4, 4]);
+    state.accept_criterion(Reply {
+        rows: Ok(collection_rows()),
+        stale: false,
+    });
+    state
+}
+
+fn collection_rows() -> Vec<Row> {
+    let mut rows = rows(&[4, 4]);
+    rows[1].films[0] = page_card("coll0001", "Directed by Someone");
+    rows
+}
+
+fn listing(sizes: &[usize]) -> Listing {
+    let mut rows = rows(sizes);
+    for row in &mut rows {
+        for film in &mut row.films {
+            film.id = format!("page{}", film.id);
+        }
+    }
+    Listing {
+        title: "Directed by Someone Else".into(),
+        text: "About them.".into(),
+        rows,
+    }
+}
+
+#[test]
+fn a_collection_opens_as_a_page_and_back_returns_to_its_card() {
+    let mut state = with_a_collection();
+    state.criterion_direction(Direction::Down);
+    assert_eq!(state.focus, Target::Film(1, 0));
+    assert!(state.criterion_activate().is_empty());
+    let link = "https://www.criterionchannel.com/collections/coll0001/a-collection";
+    // The page loads in place of the rows; no film page opens.
+    assert!(state.criterion.detail.is_none());
+    assert!(state.criterion.rows.is_empty());
+    assert_eq!(state.criterion_page_request().as_deref(), Some(link));
+    assert_eq!(state.criterion_page_request(), None, "asked for once");
+    let page = state.criterion.page.clone().unwrap();
+    assert_eq!(
+        (page.title.as_str(), page.loading),
+        ("Directed by Someone", true)
+    );
+
+    // Another page's rows, answered late, are not shown.
+    state.accept_criterion_page((
+        "https://www.criterionchannel.com/new".into(),
+        Ok(listing(&[3])),
+    ));
+    assert!(state.criterion.rows.is_empty());
+
+    state.accept_criterion_page((link.into(), Ok(listing(&[4, 2]))));
+    let page = state.criterion.page.clone().unwrap();
+    assert_eq!(
+        (page.title.as_str(), page.text.as_str(), page.loading),
+        ("Directed by Someone Else", "About them.", false)
+    );
+    assert_eq!(state.criterion.rows.len(), 2);
+    assert_eq!(state.focus, Target::Film(0, 0));
+    // A page that says something about itself starts its rows lower.
+    assert!(state.criterion.top() > TOP);
+    // A page has no search field above its rows.
+    state.criterion_direction(Direction::Up);
+    assert_eq!(state.focus, Target::Film(0, 0));
+    state.open_criterion_search();
+    assert!(state.criterion.typing.is_none());
+
+    // The Channel's home rows, read again meanwhile, stay under the page.
+    state.accept_criterion(Reply {
+        rows: Ok(collection_rows()),
+        stale: false,
+    });
+    assert_eq!(state.criterion.rows[0].films[0].id, "pagefilm0x00");
+
+    // A film on the page opens and closes as anywhere; Back then leaves the page.
+    state.criterion_activate();
+    assert!(state.criterion.detail.is_some());
+    state.criterion_back();
+    assert!(state.criterion.page.is_some());
+    state.criterion_back();
+    assert!(state.criterion.page.is_none());
+    assert!(state.criterion_open());
+    assert_eq!(state.focus, Target::Film(1, 0));
+    assert_eq!(state.criterion.rows.len(), 2);
+    assert_eq!(state.criterion.top(), TOP);
+}
+
+#[test]
+fn a_page_that_fails_offers_try_again_and_closing_the_screen_leaves_it() {
+    let mut state = with_a_collection();
+    state.criterion_direction(Direction::Down);
+    state.criterion_activate();
+    let link = state.criterion_page_request().unwrap();
+    state.accept_criterion_page((link.clone(), Err("offline".into())));
+    let page = state.criterion.page.clone().unwrap();
+    assert!(page.failed && !page.loading);
+    assert_eq!(state.focus, Target::CriterionRetry);
+    state.criterion_activate();
+    assert_eq!(state.criterion_page_request(), Some(link.clone()));
+    assert!(state.criterion.page.as_ref().unwrap().loading);
+
+    // The Home key closes the screen; the next visit is on the Channel's own rows.
+    state.close_criterion();
+    assert!(state.criterion.page.is_none());
+    assert_eq!(state.criterion.rows.len(), 2);
+    state.accept_criterion_page((link, Ok(listing(&[4]))));
+    assert_eq!(
+        state.criterion.rows.len(),
+        2,
+        "a late answer changes nothing"
+    );
+}
+
+#[test]
+fn rows_of_other_shapes_scroll_by_their_height_and_keep_focus_in_place() {
+    let mut state = opened(&[1, 8, 8, 8]);
+    let mut rows = rows(&[1, 8, 8, 8]);
+    rows[0].shape = Shape::Hero;
+    rows[0].title.clear();
+    rows[2].shape = Shape::Poster;
+    state.accept_criterion(Reply {
+        rows: Ok(rows),
+        stale: false,
+    });
+    assert_eq!(state.focus, Target::Film(0, 0));
+    // The hero and the row under it share the screen.
+    state.criterion_direction(Direction::Down);
+    assert_eq!(state.criterion.first_row, 0);
+    for _ in 0..3 {
+        state.criterion_direction(Direction::Right);
+    }
+    assert_eq!(state.focus, Target::Film(1, 3));
+    // Posters are taller and narrower: the rows scroll until the whole row shows, and focus
+    // lands on the poster under the card it left.
+    state.criterion_direction(Direction::Down);
+    assert_eq!(state.focus, Target::Film(2, 4));
+    assert_eq!(state.criterion.first_row, 2);
+    state.criterion.settle();
+    assert_eq!(
+        state.criterion.scroll_top(),
+        state.criterion.rows[0].height() + state.criterion.rows[1].height()
+    );
+    // Five posters show at once; the sixth scrolls the row.
+    state.criterion_direction(Direction::Right);
+    assert_eq!(state.criterion.first_card(2), 1);
+
+    // A film's poster and its still are different artwork.
+    let (_, requests) = state.criterion_image_requests().unwrap();
+    let poster = requests
+        .iter()
+        .find(|request| request.show_id == image_key("film2x05/Poster"))
+        .unwrap();
+    assert_eq!(poster.size, (320, 480));
+    state.accept_criterion_image(&image_key("film2x05/Poster"), Some(frame()));
+    let browser = &state.criterion;
+    assert!(
+        browser
+            .art(Shape::Poster, &browser.rows[2].films[5])
+            .is_some()
+    );
+    assert!(
+        browser
+            .art(Shape::Wide, &browser.rows[2].films[5])
+            .is_none()
+    );
+}
+
+#[test]
+fn rows_missing_a_page_are_shown_but_read_again_next_visit() {
+    let cache = cache("partial");
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let partial = || {
+        Ok(Refresh {
+            rows: rows(&[2]),
+            complete: false,
+        })
+    };
+    let replies = load(&cache, &partial, now);
+    assert!(matches!(&replies[..], [Reply { rows: Ok(rows), stale: false }] if rows.len() == 1));
+    // A minute later they are an old copy: shown at once, then the Channel is read again.
+    let whole = || Ok(rows(&[2, 2]).into());
+    let replies = load(&cache, &whole, now + Duration::from_secs(60));
+    assert!(matches!(
+        &replies[..],
+        [Reply { rows: Ok(old), stale: true }, Reply { rows: Ok(new), stale: false }]
+            if old.len() == 1 && new.len() == 2
+    ));
+    // The whole rows are kept as fresh.
+    let offline = || Err("offline".to_owned());
+    let replies = load(&cache, &offline, now + Duration::from_secs(120));
+    assert!(matches!(&replies[..], [Reply { rows: Ok(rows), stale: false }] if rows.len() == 2));
 }
