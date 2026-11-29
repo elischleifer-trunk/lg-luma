@@ -2134,6 +2134,12 @@ fn run() -> Result<(), String> {
         for (key, image) in criterion_images.receiver.try_iter() {
             state.accept_criterion_image(&key, image);
         }
+        if let Some(link) = state.criterion_page_request() {
+            criterion_catalog.open(&link);
+        }
+        for page in criterion_catalog.paged.try_iter() {
+            state.accept_criterion_page(page);
+        }
         if let Some(film) = state.criterion_details_request() {
             criterion_catalog.describe(&film);
         }

@@ -3,18 +3,33 @@
 //! web app that loads the Channel's web player full screen and signs in with the account Home
 //! Assistant holds (see `criterion_account`).
 //!
-//! The Channel has no public API, so the rows come from Luma's search partners when their keys
-//! are stored (Settings → Search, or Home Assistant):
-//! - TMDB, whose quota is generous, lists films on the Channel by its watch-provider data:
-//!   Popular, Top Rated, Recently Released and a row per genre, refreshed twice a day.
-//! - Movie of the Night, whose quota is small, is asked only when a film is chosen, for the
-//!   film's page on the Channel. Links are kept for a month. Without one, the player opens the
-//!   Channel's search for the title.
+//! The Channel has no public API. A worker reads its public pages, which need no sign-in, and
+//! the screen shows them as the Channel lays them out:
+//! - The home page's rows, in the Channel's own shapes: the hero across the top with what the
+//!   Channel says about it, 16:9 stills ("Neonoir", "Leaving November 30"), posters ("Fresh
+//!   from Theaters"), Criterion Collection edition covers and square Browse tiles. Then a row
+//!   for every collection it features there ("Starring Gene Tierney"), read from the
+//!   collection's page. They are refreshed twice a day.
+//! - Collections, categories and browse pages are cards too, with how many films they hold. OK
+//!   opens one as a page of its own rows, under its name and description; pages open inside
+//!   pages, and Back returns to the card. A row drawn from a larger category ends with
+//!   "See more", which opens all of it. Pages are read when opened and kept for half a day.
 //!
-//! Without a TMDB key, a worker reads the rows from the Channel's public home page instead. Its
-//! class names are generated and change between deployments; parsing relies only on stable
-//! parts: each row's `<h2>` heading, the `/films/<id>/<slug>` card links and the card titles'
-//! element IDs. That page's artwork comes from the Channel's video host by film ID.
+//! Series, extras and promotions are left out. The pages' class names are generated and change
+//! between deployments; parsing relies only on their stable parts: `<section>`s, `<h2>`
+//! headings, lists whose class ends in `_rail` or `_grid`, `--card-aspect-ratio`, the
+//! `/films/<id>/<slug>` and page links, the card titles' element IDs and a few class suffixes
+//! (`_metaLeft`, `_metaFilmCount`, `_body`, `_description`). Artwork comes from the Channel's
+//! video host by film ID, or for tiles and heroes from the Channel's own image host.
+//!
+//! Luma's search partners fill in when their keys are stored (Settings → Search, or Home
+//! Assistant):
+//! - TMDB lists the Channel's whole catalog by its watch-provider data, for search. When the
+//!   Channel's pages cannot be read, it also gives the rows: Popular, Top Rated, Recently
+//!   Released and a row per genre.
+//! - Movie of the Night, whose quota is small, is asked only when a film TMDB listed is chosen,
+//!   for the film's page on the Channel. Links are kept for a month. Without one, the player
+//!   opens the Channel's search for the title.
 //!
 //! OK on a film opens its detail page. Its details come from the film's Channel page
 //! (schema.org data and the synopsis) when that is known, else from TMDB; Play opens the player.
@@ -66,6 +81,9 @@ pub const HERO_SIZE: (u32, u32) = (1280, 720);
 const DETAILS_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 const SYNOPSIS_LIMIT: usize = 1200;
 const ROW_LIMIT: usize = 40;
+/// Every collection the Channel features gets a row of its own, about 20 of them, each read
+/// from a page of about 70 KB. This only bounds a page that lists far more than that.
+const COLLECTION_LIMIT: usize = 40;
 const FILM_LIMIT: usize = 100;
 const CATALOG_KEY: &str = "criterion:catalog";
 /// The whole catalog is 160-odd TMDB pages, so it is fetched at most once a day.
@@ -99,8 +117,80 @@ pub struct Film {
     pub link: Option<String>,
     /// TMDB's ID, for finding the film's page with Movie of the Night.
     pub tmdb: Option<u64>,
-    /// 16:9 artwork.
+    /// Artwork in the shape of the row the card is in.
     pub image: String,
+    /// What OK opens: the film's page, or a page of the Channel.
+    #[serde(default)]
+    pub kind: Kind,
+}
+
+/// What a card is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kind {
+    #[default]
+    Film,
+    /// A collection, a category or another page of the Channel, which opens as rows of its
+    /// own. Its `link` is that page and its `year` says how much it holds ("5 Films").
+    Page,
+}
+
+/// How a row's cards are drawn, after the Channel's own: its rows differ in shape.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Shape {
+    /// 16:9 stills.
+    #[default]
+    Wide,
+    /// 2:3 theatrical posters.
+    Poster,
+    /// Criterion Collection edition covers.
+    Edition,
+    /// Square tiles whose artwork carries their name.
+    Square,
+    /// The feature across the top of a page: one card, the width of the screen.
+    Hero,
+}
+
+/// The space between cards.
+pub const GAP: f32 = 32.;
+/// A row's heading, above its cards.
+pub const HEADING: f32 = 48.;
+
+impl Shape {
+    /// A card's size on the 1920×1080 screen.
+    pub fn card(self) -> (f32, f32) {
+        match self {
+            Self::Wide => (IMAGE_SIZE.0 as f32, IMAGE_SIZE.1 as f32),
+            Self::Poster => (320., 480.),
+            Self::Edition => (320., 398.),
+            Self::Square => (320., 320.),
+            Self::Hero => (1728., 520.),
+        }
+    }
+
+    /// Cards on screen at once; the row scrolls to keep the focused card inside them.
+    pub fn visible(self) -> usize {
+        match self {
+            Self::Wide => VISIBLE_CARDS,
+            Self::Hero => 1,
+            _ => 5,
+        }
+    }
+
+    /// The room under a card for its title and details.
+    pub fn caption(self) -> f32 {
+        match self {
+            Self::Square | Self::Hero => 36.,
+            _ => 84.,
+        }
+    }
+
+    /// The largest size artwork is decoded to. The hero's is 16:9 and cropped to its card.
+    pub fn decode(self) -> (u32, u32) {
+        match self {
+            Self::Hero => (1728, 972),
+            _ => (self.card().0 as u32, self.card().1 as u32),
+        }
+    }
 }
 
 impl Film {
@@ -160,55 +250,462 @@ impl Details {
 pub struct Row {
     pub title: String,
     pub films: Vec<Film>,
+    #[serde(default)]
+    pub shape: Shape,
+    /// What the Channel says about the row: the blurb over a hero.
+    #[serde(default)]
+    pub text: String,
+}
+
+impl Row {
+    /// The room above the cards: the heading's, or a little air over an untitled row (a
+    /// hero, or a further row of a grid).
+    pub fn heading(&self) -> f32 {
+        if self.title.is_empty() || self.shape == Shape::Hero {
+            0.
+        } else {
+            HEADING
+        }
+    }
+
+    /// The row's whole height.
+    pub fn height(&self) -> f32 {
+        self.heading() + self.shape.card().1 + self.shape.caption()
+    }
+
+    /// A row of 16:9 cards.
+    pub fn new(title: impl Into<String>, films: Vec<Film>) -> Self {
+        Self {
+            title: title.into(),
+            films,
+            shape: Shape::Wide,
+            text: String::new(),
+        }
+    }
 }
 
 // ---- Parsing --------------------------------------------------------------------------------
 
-/// The film rows on the Channel's home page, in page order. Sections without a heading (the
-/// hero carousel) or with fewer than two films (collection and director rows) are left out.
+/// The rows of a page of the Channel, in page order: its hero, then each list of cards under
+/// its heading, in the list's own shape. A list holds films and the Channel's pages
+/// (collections, categories); series, extras and promotions are left out, and so is a list
+/// left with fewer than two cards. A row whose heading links to all of it ends with a
+/// "See more" card. A grid of films (a collection's or a category's) becomes untitled rows.
 pub fn parse(html: &str) -> Vec<Row> {
     let mut rows = Vec::new();
-    for section in html.split("<section").skip(1) {
-        let Some(title) = heading(section) else {
-            continue;
-        };
-        let mut films: Vec<Film> = Vec::new();
-        let mut rest = section;
-        while let Some(start) = rest.find(r#"href="/films/"#) {
-            rest = &rest[start + r#"href="/films/"#.len()..];
-            let Some(end) = rest.find('"') else { break };
-            let (id, slug) = rest[..end].split_once('/').unwrap_or(("", ""));
-            if !valid_id(id) || !valid_slug(slug) || films.iter().any(|film| film.id == id) {
-                continue;
+    for chunk in html.split("<section").skip(1) {
+        // What follows a section belongs to no heading: a collection's grid of films.
+        let (section, after) = chunk.split_once("</section>").unwrap_or((chunk, ""));
+        if section.contains(r#"aria-roledescription="carousel""#) {
+            rows.extend(hero(section, html));
+        }
+        for (part, headed) in [(section, true), (after, false)] {
+            let mut rest = part;
+            while let Some((context, body, grid, tail)) = next_list(rest) {
+                rest = tail;
+                list_rows(&mut rows, if headed { context } else { "" }, body, grid);
             }
-            // The card's own markup runs to the next list item.
-            let card = &rest[..rest.find("<li").unwrap_or(rest.len())];
-            let Some(title) = card_title(section, id) else {
-                continue;
+        }
+        if rows.len() >= ROW_LIMIT {
+            rows.truncate(ROW_LIMIT);
+            break;
+        }
+    }
+    rows
+}
+
+/// The next list of cards in `html`: what precedes it (its heading), its items, whether it is
+/// a grid rather than a rail, and what follows it. The lists' class names end in `_rail` or
+/// `_grid` after a generated prefix.
+fn next_list(html: &str) -> Option<(&str, &str, bool, &str)> {
+    let mut from = 0;
+    loop {
+        let start = from + html[from..].find(r#"<ul class=""#)?;
+        let class_start = start + r#"<ul class=""#.len();
+        let class_end = class_start + html[class_start..].find('"')?;
+        let class = &html[class_start..class_end];
+        let (rail, grid) = (
+            class.split(' ').any(|name| name.ends_with("_rail")),
+            class.split(' ').any(|name| name.ends_with("_grid")),
+        );
+        if !rail && !grid {
+            from = class_end;
+            continue;
+        }
+        let end = class_end
+            + html[class_end..]
+                .find("</ul>")
+                .unwrap_or(html.len() - class_end);
+        return Some((&html[..start], &html[class_end..end], grid, &html[end..]));
+    }
+}
+
+/// Adds the rows a list makes.
+fn list_rows(rows: &mut Vec<Row>, context: &str, body: &str, grid: bool) {
+    let shape = shape(context);
+    let mut films = cards(body, shape);
+    if films.len() < 2 {
+        return;
+    }
+    let pages = films.iter().all(|film| film.kind == Kind::Page);
+    let title = heading(context).unwrap_or_else(|| {
+        // The Channel's tiles and its grid of categories have no heading of their own.
+        match (pages, shape) {
+            (true, Shape::Square) => "Browse".to_owned(),
+            (true, _) => "Categories".to_owned(),
+            _ => String::new(),
+        }
+    });
+    if grid && !pages {
+        for (index, films) in films.chunks(shape.visible()).enumerate() {
+            rows.push(Row {
+                title: if index == 0 {
+                    title.clone()
+                } else {
+                    String::new()
+                },
+                films: films.to_vec(),
+                shape,
+                text: String::new(),
+            });
+        }
+        return;
+    }
+    // "See more", beside the heading: the page with everything in the row.
+    if let Some((link, id)) = context
+        .find("</h2>")
+        .and_then(|end| href(&context[end..]))
+        .and_then(page_link)
+    {
+        films.push(Film {
+            id: format!("more-{id}"),
+            title: "See more".into(),
+            year: String::new(),
+            length: String::new(),
+            link: Some(link),
+            tmdb: None,
+            image: String::new(),
+            kind: Kind::Page,
+        });
+    }
+    rows.push(Row {
+        title,
+        films,
+        shape,
+        text: String::new(),
+    });
+}
+
+/// The shape of the list `context` introduces, by its cards' height as a percentage of their
+/// width (`--card-aspect-ratio:150`).
+fn shape(context: &str) -> Shape {
+    let marker = "--card-aspect-ratio:";
+    let ratio = context.rfind(marker).and_then(|start| {
+        let text = &context[start + marker.len()..];
+        let end = text
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(text.len());
+        text[..end].parse::<f32>().ok()
+    });
+    match ratio {
+        Some(ratio) if ratio >= 140. => Shape::Poster,
+        Some(ratio) if ratio >= 110. => Shape::Edition,
+        Some(ratio) if ratio >= 90. => Shape::Square,
+        _ => Shape::Wide,
+    }
+}
+
+/// The first link in `html`.
+fn href(html: &str) -> Option<&str> {
+    let start = html.find(r#"href=""#)? + r#"href=""#.len();
+    let end = start + html[start..].find('"')?;
+    Some(&html[start..end])
+}
+
+/// A link to a film: its address, ID and slug.
+fn film_link(link: &str) -> Option<(String, &str)> {
+    let path = link.strip_prefix(ORIGIN).unwrap_or(link);
+    let (id, slug) = path.strip_prefix("/films/")?.split_once('/')?;
+    (valid_id(id) && valid_slug(slug)).then(|| (format!("{ORIGIN}/films/{id}/{slug}"), id))
+}
+
+/// A link to a page of the Channel that opens as rows: its address and an ID for its card.
+fn page_link(link: &str) -> Option<(String, String)> {
+    let path = link.strip_prefix(ORIGIN).unwrap_or(link);
+    if path == "/new" {
+        return Some((format!("{ORIGIN}/new"), "new".into()));
+    }
+    if let Some(slug) = path.strip_prefix("/discover/") {
+        return valid_slug(slug).then(|| {
+            (
+                format!("{ORIGIN}/discover/{slug}"),
+                format!("discover-{slug}"),
+            )
+        });
+    }
+    let (kind, rest) = ["/collections/", "/categories/"]
+        .into_iter()
+        .find_map(|kind| Some((kind, path.strip_prefix(kind)?)))?;
+    let (id, slug) = rest.split_once('/')?;
+    (valid_id(id) && valid_slug(slug))
+        .then(|| (format!("{ORIGIN}{kind}{id}/{slug}"), id.to_owned()))
+}
+
+/// Whether `link` is a page [`Service::open`] may read.
+pub fn opens(link: &str) -> bool {
+    link.starts_with(ORIGIN) && page_link(link).is_some_and(|(page, _)| page == link)
+}
+
+/// Artwork the Channel serves itself (tiles and heroes), at `width`: its addresses end in
+/// `_<width>x0.webp`. Anything but a plain address there is refused.
+fn own_image(html: &str, width: u32) -> Option<String> {
+    let marker = r#"data-src="https://cc.criterion.com/uploads/"#;
+    let start = html.find(marker)? + r#"data-src=""#.len();
+    let end = start + html[start..].find('"')?;
+    let url = &html[start..end];
+    if url.len() > 400
+        || !url
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/:._-".contains(&b))
+        || url.contains("..")
+    {
+        return None;
+    }
+    let (stem, size) = url.rsplit_once('_')?;
+    let wanted = format!("_{width}x0.webp");
+    Some(if size.ends_with("x0.webp") {
+        format!("{stem}{wanted}")
+    } else {
+        url.to_owned()
+    })
+}
+
+/// The cards of a list, each once, in page order.
+fn cards(body: &str, shape: Shape) -> Vec<Film> {
+    let mut films: Vec<Film> = Vec::new();
+    for item in body.split("<li").skip(1) {
+        let Some(link) = href(item) else { continue };
+        let film = if let Some((link, id)) = film_link(link) {
+            let art = match shape {
+                Shape::Poster => "default_2x3",
+                Shape::Edition => "default_bluray",
+                _ => "regalia_16x9",
             };
-            films.push(Film {
+            card_title(item, id).map(|title| Film {
                 id: id.into(),
                 title,
-                year: meta(card, "metaLeft"),
-                length: meta(card, "metaRight"),
-                link: Some(format!("{ORIGIN}/films/{id}/{slug}")),
+                year: meta(item, "metaLeft"),
+                length: meta(item, "metaRight"),
+                link: Some(link),
                 tmdb: None,
                 image: format!(
-                    "{JW_IMAGES}/{id}/images/regalia_16x9.webp?fallback=default_16x9&width=480"
+                    "{JW_IMAGES}/{id}/images/{art}.webp?fallback=default_16x9&width=480"
                 ),
-            });
+                kind: Kind::Film,
+            })
+        } else if let Some((link, id)) = page_link(link) {
+            card_title(item, &id)
+                .or_else(|| attribute(item, "alt"))
+                .map(|title| Film {
+                    title,
+                    year: element_text(item, r#"_metaFilmCount">"#, "</div>").unwrap_or_default(),
+                    length: String::new(),
+                    link: Some(link),
+                    tmdb: None,
+                    image: own_image(item, 640).unwrap_or_else(|| {
+                        format!(
+                            "{JW_IMAGES}/{id}/images/regalia_16x9.webp?fallback=default_16x9&width=480"
+                        )
+                    }),
+                    kind: Kind::Page,
+                    id,
+                })
+        } else {
+            None
+        };
+        let Some(film) = film else { continue };
+        if films.iter().all(|other| other.id != film.id) {
+            films.push(film);
             if films.len() == FILM_LIMIT {
                 break;
             }
         }
-        if films.len() >= 2 {
-            rows.push(Row { title, films });
-            if rows.len() == ROW_LIMIT {
-                break;
+    }
+    films
+}
+
+/// The text of the first `name="…"` attribute in `html`.
+fn attribute(html: &str, name: &str) -> Option<String> {
+    let marker = format!(r#"{name}=""#);
+    let start = html.find(&marker)? + marker.len();
+    let end = start + html[start..].find('"')?;
+    let text = clean(&html[start..end]);
+    (!text.is_empty()).then_some(text)
+}
+
+/// The feature across the top of a page: its artwork, what the Channel says about it and the
+/// film or page it opens. `page` is the whole page, where a card may name what it links to.
+fn hero(section: &str, page: &str) -> Option<Row> {
+    let link = href(section)?;
+    let (link, id, kind) = match (film_link(link), page_link(link)) {
+        (Some((link, id)), _) => (link, id.to_owned(), Kind::Film),
+        (None, Some((link, id))) => (link, id, Kind::Page),
+        _ => return None,
+    };
+    let image = own_image(section, 1920)?;
+    // The slide's artwork is named after the film on some pages; else a card elsewhere on the
+    // page names it; else its address does.
+    let title = attribute(section, "alt")
+        .filter(|alt| alt != "Slide" && alt != "Logo")
+        .or_else(|| card_title(page, &id))
+        .unwrap_or_else(|| {
+            let slug = link.rsplit('/').next().unwrap_or_default();
+            slug.split('-')
+                .map(|word| {
+                    let mut letters = word.chars();
+                    letters
+                        .next()
+                        .map(|first| first.to_uppercase().chain(letters).collect::<String>())
+                        .unwrap_or_default()
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
+    Some(Row {
+        title: String::new(),
+        films: vec![Film {
+            id,
+            title,
+            year: String::new(),
+            length: String::new(),
+            link: Some(link),
+            tmdb: None,
+            image,
+            kind,
+        }],
+        shape: Shape::Hero,
+        text: element_text(section, r#"_body">"#, "</div>").unwrap_or_default(),
+    })
+}
+
+/// One of the Channel's collections: a director's films, a star's, a theme.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Collection {
+    pub title: String,
+    /// Its page, which lists its films.
+    pub link: String,
+}
+
+/// The collections the Channel features on its home page: the cards of the first row that
+/// holds collections rather than films, in page order. The heading itself ("Featured
+/// Collections") is not relied on.
+fn featured(rows: &[Row]) -> Vec<Collection> {
+    let collection = |film: &Film| {
+        let link = film.link.clone().filter(|link| {
+            film.kind == Kind::Page && link.starts_with(&format!("{ORIGIN}/collections/"))
+        })?;
+        Some(Collection {
+            title: film.title.clone(),
+            link,
+        })
+    };
+    rows.iter()
+        .filter(|row| row.shape == Shape::Wide && row.films.len() >= 2)
+        .find_map(|row| row.films.iter().map(collection).collect::<Option<Vec<_>>>())
+        .unwrap_or_default()
+}
+
+/// The films a page lists, each once.
+fn listed_films(html: &str) -> Vec<Film> {
+    let mut films: Vec<Film> = Vec::new();
+    for film in parse(html).into_iter().flat_map(|row| row.films) {
+        if film.kind == Kind::Film && films.iter().all(|other| other.id != film.id) {
+            films.push(film);
+        }
+    }
+    films
+}
+
+/// The Channel's own rows: its home page's, then a row for every collection it features there
+/// that is not already one of them, so the rows follow the Channel as its features change.
+/// `get` fetches a page of the Channel. A collection whose page fails or lists fewer than two
+/// films is left out.
+pub fn channel_rows(get: &dyn Fn(&str) -> Result<String, String>) -> Result<Refresh, String> {
+    let home = get(&format!("{ORIGIN}/"))?;
+    let mut rows = parse(&home);
+    if !rows.iter().any(|row| row.shape != Shape::Hero) {
+        return Err("The Criterion Channel page had no films".to_owned());
+    }
+    let mut fetched = 0;
+    let mut complete = true;
+    for collection in featured(&rows) {
+        if fetched == COLLECTION_LIMIT {
+            break;
+        }
+        let title = collection.title.to_lowercase();
+        if rows.iter().any(|row| row.title.to_lowercase() == title) {
+            continue;
+        }
+        fetched += 1;
+        match get(&collection.link) {
+            Ok(page) => {
+                let films = listed_films(&page);
+                if films.len() >= 2 {
+                    rows.push(Row::new(collection.title, films));
+                }
+            }
+            Err(error) => {
+                complete = false;
+                crate::telemetry::log_warn!("criterion", "{}: {error}", collection.title);
             }
         }
     }
-    rows
+    Ok(Refresh { rows, complete })
+}
+
+/// Rows read from the network, and whether every page they come from was read: rows missing
+/// a collection whose page failed are shown, but read again at the next visit.
+#[derive(Debug, PartialEq)]
+pub struct Refresh {
+    pub rows: Vec<Row>,
+    pub complete: bool,
+}
+
+impl From<Vec<Row>> for Refresh {
+    fn from(rows: Vec<Row>) -> Self {
+        Self {
+            rows,
+            complete: true,
+        }
+    }
+}
+
+/// A page of the Channel opened from a card: a collection, a category, a browse page.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Listing {
+    pub title: String,
+    /// What the Channel says about it.
+    pub text: String,
+    pub rows: Vec<Row>,
+}
+
+/// A collection's, category's or browse page's rows, with its name and description.
+pub fn parse_page(html: &str) -> Listing {
+    let title = html
+        .find("<h1")
+        .and_then(|start| element_text(&html[start..], ">", "</h1>"))
+        .map(|title| clean(&title))
+        .unwrap_or_default();
+    let text = html
+        .find(r#"_description"#)
+        .and_then(|start| element_text(&html[start..], ">", "</p>"))
+        .map(|text| clean_up_to(&text, 600))
+        .unwrap_or_default();
+    Listing {
+        title,
+        text,
+        rows: parse(html),
+    }
 }
 
 fn heading(section: &str) -> Option<String> {
@@ -599,10 +1096,7 @@ pub fn tmdb_rows(get: &TmdbGet) -> Result<Vec<Row>, String> {
                     .take(FILM_LIMIT)
                     .collect();
                 if films.len() >= 2 {
-                    rows.push(Row {
-                        title: (*title).into(),
-                        films,
-                    });
+                    rows.push(Row::new(*title, films));
                 }
             }
             Err(error) => last_error = Some(error),
@@ -650,6 +1144,7 @@ fn tmdb_listed_film(movie: &Value) -> Option<Film> {
         image: backdrop
             .map(|backdrop| format!("{TMDB_IMAGES}{backdrop}"))
             .unwrap_or_default(),
+        kind: Kind::Film,
     })
 }
 
@@ -761,7 +1256,7 @@ fn index_rows(rows: &[Row]) -> Vec<Indexed> {
     index(
         rows.iter()
             .flat_map(|row| &row.films)
-            .filter(|film| seen.insert(film.id.clone()))
+            .filter(|film| film.kind == Kind::Film && seen.insert(film.id.clone()))
             .map(|film| Listed {
                 film: film.clone(),
                 original: String::new(),
@@ -966,18 +1461,22 @@ pub type Resolved = (String, String);
 /// A film's details, for the film `id` asked about.
 pub type Described = (String, Result<Details, String>);
 
+/// A page of the Channel, for the address asked about.
+pub type Paged = (String, Result<Listing, String>);
+
 enum Request {
-    Rows,
     Link {
         id: String,
         tmdb: u64,
         title: String,
     },
     Details(Film),
+    Page(String),
 }
 
 pub struct Service {
     sender: mpsc::Sender<Request>,
+    rows: mpsc::Sender<()>,
     catalog: mpsc::Sender<()>,
     pub receiver: mpsc::Receiver<Reply>,
     /// The whole catalog for search; empty when it cannot be had.
@@ -986,6 +1485,7 @@ pub struct Service {
     pub people: mpsc::Receiver<Credited>,
     pub resolved: mpsc::Receiver<Resolved>,
     pub described: mpsc::Receiver<Described>,
+    pub paged: mpsc::Receiver<Paged>,
 }
 
 /// Reads one film's credits by TMDB's ID.
@@ -993,7 +1493,7 @@ pub type CreditsOf<'a> = Box<dyn Fn(u64) -> Result<Credits, String> + Send + Syn
 
 /// Where the worker gets rows and links: the network, or a test's fixtures.
 pub trait Source: Send + Sync + 'static {
-    fn rows(&self) -> Result<Vec<Row>, String>;
+    fn rows(&self) -> Result<Refresh, String>;
     /// Every film on the Channel, for search. Fails without a TMDB token.
     fn catalog(&self) -> Result<Catalog, String> {
         Err("No catalog".into())
@@ -1006,6 +1506,10 @@ pub trait Source: Send + Sync + 'static {
     /// None when no Movie of the Night key is stored.
     fn link(&self, tmdb: u64) -> Option<Result<Option<String>, String>>;
     fn details(&self, film: &Film) -> Result<Details, String>;
+    /// A collection's, category's or browse page's rows.
+    fn page(&self, _link: &str) -> Result<Listing, String> {
+        Err("No pages".into())
+    }
 }
 
 /// Luma's search keys, read again for every request so a key set later is used at once.
@@ -1024,23 +1528,21 @@ impl Network {
 }
 
 impl Source for Network {
-    fn rows(&self) -> Result<Vec<Row>, String> {
-        if let Some(http) = self.keys().tmdb_http() {
-            let get = |path: &str, query: &[(&'static str, String)]| {
-                http.get::<Value>(path, &Query(query.to_vec()))
-                    .map_err(|e| format!("TMDB: {e}"))
-            };
-            match tmdb_rows(&get) {
-                Ok(rows) => return Ok(rows),
-                Err(error) => crate::telemetry::log_warn!("criterion", "{error}"),
-            }
-        }
-        let rows = parse(&fetch(&self.agent, &format!("{ORIGIN}/"))?);
-        if rows.is_empty() {
-            Err("The Criterion Channel page had no films".to_owned())
-        } else {
-            Ok(rows)
-        }
+    /// The Channel's own rows; when its pages cannot be read, TMDB's with a token.
+    fn rows(&self) -> Result<Refresh, String> {
+        let error = match channel_rows(&|url| fetch(&self.agent, url)) {
+            Ok(rows) => return Ok(rows),
+            Err(error) => error,
+        };
+        let Some(http) = self.keys().tmdb_http() else {
+            return Err(error);
+        };
+        crate::telemetry::log_warn!("criterion", "{error}; listing films from TMDB");
+        let get = |path: &str, query: &[(&'static str, String)]| {
+            http.get::<Value>(path, &Query(query.to_vec()))
+                .map_err(|e| format!("TMDB: {e}"))
+        };
+        tmdb_rows(&get).map(Refresh::from)
     }
 
     fn catalog(&self) -> Result<Catalog, String> {
@@ -1113,6 +1615,24 @@ impl Source for Network {
         };
         tmdb_details(&get, id)
     }
+
+    fn page(&self, link: &str) -> Result<Listing, String> {
+        self.read_page(link)
+    }
+}
+
+impl Network {
+    fn read_page(&self, link: &str) -> Result<Listing, String> {
+        if !opens(link) {
+            return Err(format!("Not a page of the Criterion Channel: {link}"));
+        }
+        let listing = parse_page(&fetch(&self.agent, link)?);
+        if listing.rows.is_empty() {
+            Err(format!("The Criterion Channel page {link} had no films"))
+        } else {
+            Ok(listing)
+        }
+    }
 }
 
 impl Service {
@@ -1134,6 +1654,7 @@ impl Service {
         let (replies, receiver) = mpsc::channel();
         let (links, resolved) = mpsc::channel();
         let (descriptions, described) = mpsc::channel();
+        let (pages, paged) = mpsc::channel();
         // The catalog takes a minute to read on the TV: its own thread, so Play is not kept
         // waiting behind it.
         let (catalog, catalog_requests) = mpsc::channel::<()>();
@@ -1178,16 +1699,24 @@ impl Service {
                 }
             });
         }
+        // The rows are some twenty pages of the Channel, read one after another: their own
+        // thread too, so a film's page and Play are not kept waiting behind them.
+        let (rows, rows_requests) = mpsc::channel::<()>();
+        {
+            let (source, cache) = (source.clone(), cache.clone());
+            std::thread::spawn(move || {
+                while rows_requests.recv().is_ok() {
+                    while rows_requests.try_recv().is_ok() {}
+                    // An old copy from disk goes at once, before the Channel is read again.
+                    load_into(&cache, &|| source.rows(), SystemTime::now(), &mut |reply| {
+                        let _ = replies.send(reply);
+                    });
+                }
+            });
+        }
         std::thread::spawn(move || {
             while let Ok(request) = requests.recv() {
                 match request {
-                    Request::Rows => {
-                        for reply in load(&cache, &|| source.rows(), SystemTime::now()) {
-                            if replies.send(reply).is_err() {
-                                return;
-                            }
-                        }
-                    }
                     Request::Link { id, tmdb, title } => {
                         let link = link(&cache, &*source, tmdb, &title, SystemTime::now());
                         if links.send((id, link)).is_err() {
@@ -1200,22 +1729,35 @@ impl Service {
                             return;
                         }
                     }
+                    Request::Page(link) => {
+                        let listing = page(&cache, &*source, &link, SystemTime::now());
+                        if pages.send((link, listing)).is_err() {
+                            return;
+                        }
+                    }
                 }
             }
         });
         Self {
             sender,
+            rows,
             catalog,
             receiver,
             indexed,
             people,
             resolved,
             described,
+            paged,
         }
     }
 
+    /// Asks for a page of the Channel; its rows arrive on `paged`.
+    pub fn open(&self, link: &str) {
+        let _ = self.sender.send(Request::Page(link.to_owned()));
+    }
+
     pub fn load(&self) {
-        let _ = self.sender.send(Request::Rows);
+        let _ = self.rows.send(());
     }
 
     /// Asks for the whole catalog, for search; it arrives on `indexed`.
@@ -1282,30 +1824,62 @@ fn link(cache: &DiskCache, source: &dyn Source, tmdb: u64, title: &str, now: Sys
     }
 }
 
-/// A fresh copy from disk; else any copy from disk at once, then new rows from the network.
-fn load(
+/// A page of the Channel: a copy from disk less than half a day old, else from the Channel,
+/// else an older copy when the Channel is away.
+fn page(
     cache: &DiskCache,
-    fetch: &dyn Fn() -> Result<Vec<Row>, String>,
+    source: &dyn Source,
+    link: &str,
     now: SystemTime,
-) -> Vec<Reply> {
+) -> Result<Listing, String> {
+    let key = format!("criterion:page:{link}");
+    if let Some(listing) = cache.get::<Listing>(&key, FRESH, now) {
+        return Ok(listing);
+    }
+    match source.page(link) {
+        Ok(listing) => {
+            cache.put(&key, &listing, now);
+            Ok(listing)
+        }
+        Err(error) => {
+            crate::telemetry::log_warn!("criterion", "{error}");
+            cache.get::<Listing>(&key, STALE, now).ok_or(error)
+        }
+    }
+}
+
+/// A fresh copy from disk; else any copy from disk at once, then new rows from the network.
+/// Rows missing a page that failed are shown but kept only as an old copy, so the next visit
+/// reads the Channel again.
+fn load_into(
+    cache: &DiskCache,
+    fetch: &dyn Fn() -> Result<Refresh, String>,
+    now: SystemTime,
+    reply: &mut dyn FnMut(Reply),
+) {
     if let Some(rows) = cache.get::<Vec<Row>>(CACHE_KEY, FRESH, now) {
-        return vec![Reply {
+        reply(Reply {
             rows: Ok(rows),
             stale: false,
-        }];
+        });
+        return;
     }
-    let mut replies = Vec::new();
     let stale = cache.get::<Vec<Row>>(CACHE_KEY, STALE, now);
     if let Some(rows) = &stale {
-        replies.push(Reply {
+        reply(Reply {
             rows: Ok(rows.clone()),
             stale: true,
         });
     }
     match fetch() {
-        Ok(rows) => {
-            cache.put(CACHE_KEY, &rows, now);
-            replies.push(Reply {
+        Ok(Refresh { rows, complete }) => {
+            let stored = if complete {
+                now
+            } else {
+                now.checked_sub(FRESH).unwrap_or(now)
+            };
+            cache.put(CACHE_KEY, &rows, stored);
+            reply(Reply {
                 rows: Ok(rows),
                 stale: false,
             });
@@ -1314,13 +1888,23 @@ fn load(
             crate::telemetry::log_warn!("criterion", "{error}");
             // The old copy stays on screen; with none, the screen says it could not load.
             if stale.is_none() {
-                replies.push(Reply {
+                reply(Reply {
                     rows: Err(error),
                     stale: false,
                 });
             }
         }
     }
+}
+
+#[cfg(test)]
+fn load(
+    cache: &DiskCache,
+    fetch: &dyn Fn() -> Result<Refresh, String>,
+    now: SystemTime,
+) -> Vec<Reply> {
+    let mut replies = Vec::new();
+    load_into(cache, fetch, now, &mut |reply| replies.push(reply));
     replies
 }
 
@@ -1519,11 +2103,10 @@ fn fetch(agent: &ureq::Agent, url: &str) -> Result<String, String> {
 
 // ---- Screen state ---------------------------------------------------------------------------
 
-/// Cards per row on screen at once; the row scrolls to keep the focused card inside them.
+/// 16:9 cards per row on screen at once ([`Shape::visible`]). Focus moves down through the rows
+/// on screen before they scroll, as on Apple TV and Google TV, rather than every row jumping to
+/// the top.
 pub const VISIBLE_CARDS: usize = 4;
-/// Rows wholly on screen, with the next one's top showing below. Focus moves down through them
-/// before the rows scroll, as on Apple TV and Google TV, rather than every row jumping to the top.
-pub const VISIBLE_ROWS: usize = 2;
 /// How quickly scrolling settles: about 95% of the way in 0.2 s.
 const SCROLL_SPEED: f32 = 15.;
 
@@ -1587,7 +2170,31 @@ pub struct Browser {
     pub typing: Option<Target>,
     /// The card Up left for the search field, which Down returns to.
     above: Option<(usize, usize)>,
+    /// The page of the Channel opened from a card, whose rows are on screen.
+    pub page: Option<Opened>,
+    /// The pages under it as they were left, the Channel's home first.
+    below: Vec<Channel>,
+    /// A page the main loop asks the catalog worker for.
+    page_request: Option<String>,
 }
+
+/// A page of the Channel opened from a card: a collection, a category, a browse page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Opened {
+    pub link: String,
+    pub title: String,
+    /// What the Channel says about it, once it has loaded.
+    pub text: String,
+    pub loading: bool,
+    pub failed: bool,
+}
+
+/// Pages opened one inside another; a card deeper than this opens nothing.
+const DEPTH: usize = 8;
+/// The top of the first row, under the header.
+pub const TOP: f32 = 150.;
+/// The same on a page that says something about itself under its name.
+const TOP_WITH_TEXT: f32 = 236.;
 
 /// The Channel's rows as they were when a search began.
 struct Channel {
@@ -1595,6 +2202,8 @@ struct Channel {
     first_row: usize,
     first_card: Vec<usize>,
     focus: Target,
+    /// The page these rows are, when they are not the Channel's home.
+    page: Option<Opened>,
 }
 
 /// A film's page: its backdrop, details and Play, like a streaming service's title page.
@@ -1632,19 +2241,49 @@ impl Browser {
             .map_or(&self.rows, |channel| &channel.rows)
     }
 
-    /// Films whose artwork should be loaded: cards on screen and just beyond it, top row first.
-    fn nearby(&self) -> Vec<&Film> {
+    /// Cards whose artwork should be loaded, with the shape it is wanted in: those on screen
+    /// and just beyond it, top row first.
+    fn nearby(&self) -> Vec<(&Film, Shape)> {
         let rows = self.first_row.saturating_sub(ROWS_ABOVE)
             ..(self.first_row + ROWS_BELOW).min(self.rows.len());
         let mut films = Vec::new();
         for index in rows {
             let first = self.first_card(index);
-            let row = &self.rows[index].films;
+            let row = &self.rows[index];
             let cards = first.saturating_sub(CARDS_AROUND)
-                ..(first + VISIBLE_CARDS + CARDS_AROUND).min(row.len());
-            films.extend(&row[cards]);
+                ..(first + row.shape.visible() + CARDS_AROUND).min(row.films.len());
+            films.extend(row.films[cards].iter().map(|film| (film, row.shape)));
         }
         films
+    }
+
+    /// A card's artwork in a row of `shape`, once loaded.
+    pub fn art(&self, shape: Shape, film: &Film) -> Option<&Arc<Frame>> {
+        self.images.get(&art_key(shape, &film.id))
+    }
+
+    /// The top of the first row on screen: lower on a page that describes itself.
+    pub fn top(&self) -> f32 {
+        match &self.page {
+            Some(page) if !page.text.is_empty() => TOP_WITH_TEXT,
+            _ => TOP,
+        }
+    }
+
+    /// How far below the first row `row` starts.
+    pub fn row_top(&self, row: usize) -> f32 {
+        self.rows[..row.min(self.rows.len())]
+            .iter()
+            .map(Row::height)
+            .sum()
+    }
+
+    /// How far the rows are scrolled, gliding toward [`Self::first_row`]'s top.
+    pub fn scroll_top(&self) -> f32 {
+        let row = self.scroll_row.max(0.).floor() as usize;
+        let part = self.scroll_row.max(0.) - row as f32;
+        let height = self.rows.get(row).map_or(0., Row::height);
+        self.row_top(row) + part * height
     }
 
     pub fn film(&self, row: usize, card: usize) -> Option<&Film> {
@@ -1670,17 +2309,26 @@ impl Browser {
         }
         if row < self.first_row {
             self.first_row = row;
-        } else if row >= self.first_row + VISIBLE_ROWS {
-            self.first_row = row + 1 - VISIBLE_ROWS;
+        } else {
+            // Rows differ in height: scroll until the whole of this one is on screen.
+            let bottom = self.row_top(row) + self.rows.get(row).map_or(0., Row::height);
+            let room = 1080. - self.top();
+            while self.first_row < row && bottom - self.row_top(self.first_row) > room {
+                self.first_row += 1;
+            }
         }
         if self.first_card.len() < self.rows.len() {
             self.first_card.resize(self.rows.len(), 0);
         }
+        let visible = self
+            .rows
+            .get(row)
+            .map_or(VISIBLE_CARDS, |row| row.shape.visible());
         if let Some(first) = self.first_card.get_mut(row) {
             if card < *first {
                 *first = card;
-            } else if card >= *first + VISIBLE_CARDS {
-                *first = card + 1 - VISIBLE_CARDS;
+            } else if card >= *first + visible {
+                *first = card + 1 - visible;
             }
         }
     }
@@ -1799,7 +2447,18 @@ impl State {
             self.overlay = Some(Overlay::Criterion { restore });
             self.panel_started = None;
         }
-        // The next visit starts on the Channel's rows.
+        // The next visit starts on the Channel's rows, not on a page opened from them.
+        let browser = &mut self.criterion;
+        if !browser.below.is_empty() {
+            let home = browser.below.swap_remove(0);
+            browser.below.clear();
+            browser.rows = home.rows;
+            browser.first_row = home.first_row;
+            browser.first_card = home.first_card;
+            browser.page = None;
+            browser.page_request = None;
+            browser.settle();
+        }
         self.criterion.query.clear();
         self.end_criterion_search();
         if let Some(Overlay::Criterion { restore }) = self.overlay.take() {
@@ -1814,6 +2473,18 @@ impl State {
     pub fn accept_criterion(&mut self, reply: Reply) {
         let open = self.criterion_open();
         let browser = &mut self.criterion;
+        // A page is open over the Channel's rows: the new ones wait under it.
+        if let Some(home) = browser.below.first_mut() {
+            if let Ok(rows) = reply.rows
+                && rows != home.rows
+            {
+                home.first_card = vec![0; rows.len()];
+                home.first_row = 0;
+                home.focus = Target::Film(0, 0);
+                home.rows = rows;
+            }
+            return;
+        }
         // Search results are on screen: the new rows wait behind them, scrolled to the top.
         if let Some(channel) = &mut browser.channel {
             match reply.rows {
@@ -1823,6 +2494,7 @@ impl State {
                         channel.first_row = 0;
                         channel.focus = Target::Film(0, 0);
                         channel.rows = rows;
+                        channel.page = None;
                     }
                     browser.loading = false;
                     browser.error = None;
@@ -1891,7 +2563,9 @@ impl State {
             _ if browser.detail.is_some() => self.focus == Target::CriterionPlay,
             Target::Film(row, card) => browser.film(row, card).is_some(),
             Target::CriterionRetry => browser.rows.is_empty() && !browser.searching(),
-            Target::CriterionSearch => !browser.rows.is_empty() || browser.searching(),
+            Target::CriterionSearch => {
+                browser.page.is_none() && (!browser.rows.is_empty() || browser.searching())
+            }
             _ => false,
         };
         if !valid {
@@ -1936,6 +2610,10 @@ impl State {
             return vec![];
         };
         if row == 0 && matches!(direction, Direction::Up) {
+            // A page has no search field above its rows.
+            if self.criterion.page.is_some() {
+                return vec![];
+            }
             self.criterion.above = Some((row, card));
             self.focus = Target::CriterionSearch;
             self.dirty = true;
@@ -1954,8 +2632,11 @@ impl State {
                     Direction::Down if row + 1 < browser.rows.len() => row + 1,
                     _ => return vec![],
                 };
-                // The card in the same place on screen, or the row's last card.
-                let place = card.saturating_sub(browser.first_card(row));
+                // The card under or over this one on screen, or the row's last card: rows
+                // differ in how wide their cards are.
+                let place = card.saturating_sub(browser.first_card(row)) as f32;
+                let across = place * (browser.rows[row].shape.card().0 + GAP);
+                let place = (across / (browser.rows[next].shape.card().0 + GAP)).round() as usize;
                 let first = browser.first_card(next);
                 (
                     next,
@@ -1985,6 +2666,14 @@ impl State {
             }
             Target::CriterionRetry => {
                 let browser = &mut self.criterion;
+                if let Some(page) = &mut browser.page {
+                    // The page that did not load, again.
+                    page.loading = true;
+                    page.failed = false;
+                    browser.page_request = Some(page.link.clone());
+                    self.dirty = true;
+                    return vec![];
+                }
                 browser.requested = true;
                 browser.loading = true;
                 browser.error = None;
@@ -2001,6 +2690,10 @@ impl State {
         let Some(film) = browser.film(row, card).cloned() else {
             return;
         };
+        if film.kind == Kind::Page {
+            self.open_page(row, card, film);
+            return;
+        }
         let details = browser.described.get(&film.id).cloned();
         // One request per film at a time: reopening a page still loading asks again for nothing.
         if details.is_none() && browser.describing.insert(film.id.clone()) {
@@ -2025,6 +2718,100 @@ impl State {
             browser.animated = Some(crate::clock::now());
         }
         self.focus = Target::CriterionPlay;
+        self.dirty = true;
+    }
+
+    /// Opens a collection, a category or a browse page of the Channel in place of the rows,
+    /// which are put aside for Back. Its own rows arrive from the catalog worker.
+    fn open_page(&mut self, row: usize, card: usize, film: Film) {
+        let browser = &mut self.criterion;
+        let Some(link) = film.link.filter(|link| opens(link)) else {
+            return;
+        };
+        if browser.below.len() >= DEPTH {
+            return;
+        }
+        // "See more" is named after its row.
+        let title = if film.id.starts_with("more-") {
+            browser.rows[row].title.clone()
+        } else {
+            film.title
+        };
+        let level = Channel {
+            rows: std::mem::take(&mut browser.rows),
+            first_row: browser.first_row,
+            first_card: std::mem::take(&mut browser.first_card),
+            focus: Target::Film(row, card),
+            page: browser.page.take(),
+        };
+        browser.below.push(level);
+        browser.page = Some(Opened {
+            link: link.clone(),
+            title,
+            text: String::new(),
+            loading: true,
+            failed: false,
+        });
+        browser.page_request = Some(link);
+        browser.above = None;
+        browser.first_row = 0;
+        browser.settle();
+        self.focus = Target::CriterionRetry;
+        self.dirty = true;
+    }
+
+    /// Back on a page: the rows it was opened from, with its card focused.
+    fn close_page(&mut self) -> bool {
+        let browser = &mut self.criterion;
+        let Some(level) = browser.below.pop() else {
+            return false;
+        };
+        browser.rows = level.rows;
+        browser.first_row = level.first_row;
+        browser.first_card = level.first_card;
+        browser.page = level.page;
+        browser.page_request = None;
+        browser.settle();
+        self.focus = level.focus;
+        self.reconcile_criterion_focus();
+        self.dirty = true;
+        true
+    }
+
+    /// A page to ask the catalog worker for, once.
+    pub fn criterion_page_request(&mut self) -> Option<String> {
+        self.criterion.page_request.take()
+    }
+
+    /// A page's rows from the catalog worker, shown if that page is still the one open.
+    pub fn accept_criterion_page(&mut self, (link, listing): Paged) {
+        let open = self.criterion_open();
+        let browser = &mut self.criterion;
+        let Some(page) = browser
+            .page
+            .as_mut()
+            .filter(|page| page.link == link && page.loading)
+        else {
+            return;
+        };
+        page.loading = false;
+        match listing {
+            Ok(listing) if !listing.rows.is_empty() => {
+                if !listing.title.is_empty() {
+                    page.title = listing.title;
+                }
+                page.text = listing.text;
+                browser.rows = listing.rows;
+                browser.first_card = vec![0; browser.rows.len()];
+                browser.first_row = 0;
+                browser.settle();
+                if open && browser.detail.is_none() {
+                    self.focus = Target::Film(0, 0);
+                }
+            }
+            _ => page.failed = true,
+        }
+        self.reconcile_criterion_focus();
         self.dirty = true;
     }
 
@@ -2153,6 +2940,9 @@ impl State {
             self.close_film();
             return vec![];
         }
+        if self.close_page() {
+            return vec![];
+        }
         if self.criterion.searching() {
             if self.focus == Target::CriterionSearch {
                 // Back from the field ends the search: the Channel's rows, as they were left.
@@ -2173,6 +2963,10 @@ impl State {
     /// OK on the search field: the keyboard comes up over the screen, which stays drawn
     /// behind it, its results following what is typed.
     pub fn open_criterion_search(&mut self) {
+        // Search is the Channel's, from its home; a page has no field.
+        if self.criterion.page.is_some() {
+            return;
+        }
         let Some(Overlay::Criterion { restore }) = self.overlay.clone() else {
             return;
         };
@@ -2218,10 +3012,10 @@ impl State {
         // A row of films by title, then a row for each director and actor found.
         let mut rows = Vec::new();
         if !films.is_empty() {
-            rows.push(Row {
-                title: language.format("criterionResults", &[("query", browser.query.trim())]),
+            rows.push(Row::new(
+                language.format("criterionResults", &[("query", browser.query.trim())]),
                 films,
-            });
+            ));
         }
         for person in search_people(&browser.query, &browser.people) {
             let films: Vec<Film> = person
@@ -2238,10 +3032,10 @@ impl State {
                 Role::Director => "criterionDirectedBy",
                 Role::Actor => "criterionWith",
             };
-            rows.push(Row {
-                title: language.format(key, &[("name", &person.name)]),
+            rows.push(Row::new(
+                language.format(key, &[("name", &person.name)]),
                 films,
-            });
+            ));
         }
         // The same results (more credits arrived, or a space was typed): they stay as they
         // are scrolled and focused. The field and the nothing-found message still show what
@@ -2260,6 +3054,7 @@ impl State {
                     (_, Some((row, card))) => Target::Film(row, card),
                     _ => Target::Film(browser.first_row, browser.first_card(browser.first_row)),
                 },
+                page: None,
             });
         }
         // Results that change while one of them is focused (credits are still loading): the
@@ -2372,36 +3167,40 @@ impl State {
             return None;
         }
         let browser = &mut self.criterion;
-        let nearby: Vec<Film> = browser.nearby().into_iter().cloned().collect();
+        let nearby: Vec<(String, Film, Shape)> = browser
+            .nearby()
+            .into_iter()
+            .map(|(film, shape)| (art_key(shape, &film.id), film.clone(), shape))
+            .collect();
         let before = browser.images.len();
         browser
             .images
-            .retain(|id, _| nearby.iter().any(|film| &film.id == id));
+            .retain(|key, _| nearby.iter().any(|(wanted, ..)| wanted == key));
         let mut requests = Vec::new();
-        for film in &nearby {
-            if browser.images.contains_key(&film.id)
-                || browser.pending.contains(&film.id)
-                || browser.failed.contains(&film.id)
+        for (key, film, shape) in &nearby {
+            if browser.images.contains_key(key)
+                || browser.pending.contains(key)
+                || browser.failed.contains(key)
             {
                 continue;
             }
             // TMDB has no 16:9 image for some films: their cards show the title.
             if film.image.is_empty() {
-                browser.failed.insert(film.id.clone());
+                browser.failed.insert(key.clone());
                 continue;
             }
-            browser.pending.insert(film.id.clone());
+            browser.pending.insert(key.clone());
             requests.push(crate::posters::Request {
-                show_id: image_key(&film.id),
+                show_id: image_key(key),
                 url: film.card_image(),
-                size: IMAGE_SIZE,
+                size: shape.decode(),
             });
         }
-        // Requests for films no longer nearby are skipped by the worker; forget them here.
+        // Requests for cards no longer nearby are skipped by the worker; forget them here.
         browser
             .pending
-            .retain(|id| nearby.iter().any(|film| &film.id == id));
-        let mut wanted: Vec<String> = nearby.iter().map(|film| image_key(&film.id)).collect();
+            .retain(|key| nearby.iter().any(|(wanted, ..)| wanted == key));
+        let mut wanted: Vec<String> = nearby.iter().map(|(key, ..)| image_key(key)).collect();
         let mut hero_changed = false;
         if let Some(detail) = &mut browser.detail {
             wanted.push(hero_key(&detail.film.id));
@@ -2466,6 +3265,15 @@ const HERO_PREFIX: &str = "criterion-hero:";
 /// The image worker's ID for a film's detail-page backdrop.
 pub fn hero_key(id: &str) -> String {
     format!("{HERO_PREFIX}{id}")
+}
+
+/// What a card's artwork is kept under: a film in a row of posters has other artwork than in
+/// a row of stills.
+pub fn art_key(shape: Shape, id: &str) -> String {
+    match shape {
+        Shape::Wide => id.to_owned(),
+        shape => format!("{id}/{shape:?}"),
+    }
 }
 
 /// The image worker's ID for a film's artwork, unique among Luma's posters.
