@@ -2122,6 +2122,9 @@ fn run() -> Result<(), String> {
         for films in criterion_catalog.indexed.try_iter() {
             state.accept_criterion_catalog(films);
         }
+        for people in criterion_catalog.people.try_iter() {
+            state.accept_criterion_people(people);
+        }
         if let Some((wanted, requests)) = state.criterion_image_requests() {
             criterion_images.want(wanted.iter().map(String::as_str));
             for request in requests {
