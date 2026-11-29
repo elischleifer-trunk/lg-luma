@@ -618,13 +618,14 @@ fn listed_films(html: &str) -> Vec<Film> {
 /// that is not already one of them, so the rows follow the Channel as its features change.
 /// `get` fetches a page of the Channel. A collection whose page fails or lists fewer than two
 /// films is left out.
-pub fn channel_rows(get: &dyn Fn(&str) -> Result<String, String>) -> Result<Vec<Row>, String> {
+pub fn channel_rows(get: &dyn Fn(&str) -> Result<String, String>) -> Result<Refresh, String> {
     let home = get(&format!("{ORIGIN}/"))?;
     let mut rows = parse(&home);
     if !rows.iter().any(|row| row.shape != Shape::Hero) {
         return Err("The Criterion Channel page had no films".to_owned());
     }
     let mut fetched = 0;
+    let mut complete = true;
     for collection in featured(&rows) {
         if fetched == COLLECTION_LIMIT {
             break;
@@ -642,11 +643,29 @@ pub fn channel_rows(get: &dyn Fn(&str) -> Result<String, String>) -> Result<Vec<
                 }
             }
             Err(error) => {
+                complete = false;
                 crate::telemetry::log_warn!("criterion", "{}: {error}", collection.title);
             }
         }
     }
-    Ok(rows)
+    Ok(Refresh { rows, complete })
+}
+
+/// Rows read from the network, and whether every page they come from was read: rows missing
+/// a collection whose page failed are shown, but read again at the next visit.
+#[derive(Debug, PartialEq)]
+pub struct Refresh {
+    pub rows: Vec<Row>,
+    pub complete: bool,
+}
+
+impl From<Vec<Row>> for Refresh {
+    fn from(rows: Vec<Row>) -> Self {
+        Self {
+            rows,
+            complete: true,
+        }
+    }
 }
 
 /// A page of the Channel opened from a card: a collection, a category, a browse page.
@@ -1319,7 +1338,6 @@ pub type Described = (String, Result<Details, String>);
 pub type Paged = (String, Result<Listing, String>);
 
 enum Request {
-    Rows,
     Link {
         id: String,
         tmdb: u64,
@@ -1331,6 +1349,7 @@ enum Request {
 
 pub struct Service {
     sender: mpsc::Sender<Request>,
+    rows: mpsc::Sender<()>,
     catalog: mpsc::Sender<()>,
     pub receiver: mpsc::Receiver<Reply>,
     /// The whole catalog for search; empty when it cannot be had.
@@ -1342,7 +1361,7 @@ pub struct Service {
 
 /// Where the worker gets rows and links: the network, or a test's fixtures.
 pub trait Source: Send + Sync + 'static {
-    fn rows(&self) -> Result<Vec<Row>, String>;
+    fn rows(&self) -> Result<Refresh, String>;
     /// Every film on the Channel, for search. Fails without a TMDB token.
     fn catalog(&self) -> Result<Catalog, String> {
         Err("No catalog".into())
@@ -1373,7 +1392,7 @@ impl Network {
 
 impl Source for Network {
     /// The Channel's own rows; when its pages cannot be read, TMDB's with a token.
-    fn rows(&self) -> Result<Vec<Row>, String> {
+    fn rows(&self) -> Result<Refresh, String> {
         let error = match channel_rows(&|url| fetch(&self.agent, url)) {
             Ok(rows) => return Ok(rows),
             Err(error) => error,
@@ -1386,7 +1405,7 @@ impl Source for Network {
             http.get::<Value>(path, &Query(query.to_vec()))
                 .map_err(|e| format!("TMDB: {e}"))
         };
-        tmdb_rows(&get)
+        tmdb_rows(&get).map(Refresh::from)
     }
 
     fn catalog(&self) -> Result<Catalog, String> {
@@ -1507,16 +1526,24 @@ impl Service {
                 }
             });
         }
+        // The rows are some twenty pages of the Channel, read one after another: their own
+        // thread too, so a film's page and Play are not kept waiting behind them.
+        let (rows, rows_requests) = mpsc::channel::<()>();
+        {
+            let (source, cache) = (source.clone(), cache.clone());
+            std::thread::spawn(move || {
+                while rows_requests.recv().is_ok() {
+                    while rows_requests.try_recv().is_ok() {}
+                    // An old copy from disk goes at once, before the Channel is read again.
+                    load_into(&cache, &|| source.rows(), SystemTime::now(), &mut |reply| {
+                        let _ = replies.send(reply);
+                    });
+                }
+            });
+        }
         std::thread::spawn(move || {
             while let Ok(request) = requests.recv() {
                 match request {
-                    Request::Rows => {
-                        for reply in load(&cache, &|| source.rows(), SystemTime::now()) {
-                            if replies.send(reply).is_err() {
-                                return;
-                            }
-                        }
-                    }
                     Request::Link { id, tmdb, title } => {
                         let link = link(&cache, &*source, tmdb, &title, SystemTime::now());
                         if links.send((id, link)).is_err() {
@@ -1540,6 +1567,7 @@ impl Service {
         });
         Self {
             sender,
+            rows,
             catalog,
             receiver,
             indexed,
@@ -1555,7 +1583,7 @@ impl Service {
     }
 
     pub fn load(&self) {
-        let _ = self.sender.send(Request::Rows);
+        let _ = self.rows.send(());
     }
 
     /// Asks for the whole catalog, for search; it arrives on `indexed`.
@@ -1647,29 +1675,37 @@ fn page(
 }
 
 /// A fresh copy from disk; else any copy from disk at once, then new rows from the network.
-fn load(
+/// Rows missing a page that failed are shown but kept only as an old copy, so the next visit
+/// reads the Channel again.
+fn load_into(
     cache: &DiskCache,
-    fetch: &dyn Fn() -> Result<Vec<Row>, String>,
+    fetch: &dyn Fn() -> Result<Refresh, String>,
     now: SystemTime,
-) -> Vec<Reply> {
+    reply: &mut dyn FnMut(Reply),
+) {
     if let Some(rows) = cache.get::<Vec<Row>>(CACHE_KEY, FRESH, now) {
-        return vec![Reply {
+        reply(Reply {
             rows: Ok(rows),
             stale: false,
-        }];
+        });
+        return;
     }
-    let mut replies = Vec::new();
     let stale = cache.get::<Vec<Row>>(CACHE_KEY, STALE, now);
     if let Some(rows) = &stale {
-        replies.push(Reply {
+        reply(Reply {
             rows: Ok(rows.clone()),
             stale: true,
         });
     }
     match fetch() {
-        Ok(rows) => {
-            cache.put(CACHE_KEY, &rows, now);
-            replies.push(Reply {
+        Ok(Refresh { rows, complete }) => {
+            let stored = if complete {
+                now
+            } else {
+                now.checked_sub(FRESH).unwrap_or(now)
+            };
+            cache.put(CACHE_KEY, &rows, stored);
+            reply(Reply {
                 rows: Ok(rows),
                 stale: false,
             });
@@ -1678,13 +1714,23 @@ fn load(
             crate::telemetry::log_warn!("criterion", "{error}");
             // The old copy stays on screen; with none, the screen says it could not load.
             if stale.is_none() {
-                replies.push(Reply {
+                reply(Reply {
                     rows: Err(error),
                     stale: false,
                 });
             }
         }
     }
+}
+
+#[cfg(test)]
+fn load(
+    cache: &DiskCache,
+    fetch: &dyn Fn() -> Result<Refresh, String>,
+    now: SystemTime,
+) -> Vec<Reply> {
+    let mut replies = Vec::new();
+    load_into(cache, fetch, now, &mut |reply| replies.push(reply));
     replies
 }
 

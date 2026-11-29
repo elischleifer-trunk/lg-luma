@@ -172,7 +172,10 @@ fn featured_collections_follow_the_home_pages_rows() {
             ])),
         }
     };
-    let rows = channel_rows(&get).unwrap();
+    let refresh = channel_rows(&get).unwrap();
+    // A collection whose page failed is missing: the rows are read again next visit.
+    assert!(!refresh.complete);
+    let rows = refresh.rows;
     let titles: Vec<_> = rows.iter().map(|row| row.title.as_str()).collect();
     // The page's own rows first; a collection that fails or holds one film gives no row.
     assert_eq!(
@@ -203,7 +206,8 @@ fn featured_collections_follow_the_home_pages_rows() {
         url if url == featured[0].link => panic!("read a collection that is already a row"),
         _ => Err("offline".into()),
     };
-    assert_eq!(channel_rows(&get).unwrap().len(), 5);
+    let refresh = channel_rows(&get).unwrap();
+    assert_eq!((refresh.rows.len(), refresh.complete), (5, false));
     assert!(channel_rows(&|_| Ok("<html>Service unavailable</html>".into())).is_err());
     assert!(channel_rows(&|_| Err("offline".into())).is_err());
 }
@@ -251,7 +255,7 @@ fn card_markup_is_read_defensively() {
 fn the_catalog_uses_a_fresh_copy_and_shows_an_old_one_while_reloading() {
     let cache = cache("load");
     let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-    let page = || Ok(parse(PAGE));
+    let page = || Ok(parse(PAGE).into());
     let offline = || Err("offline".to_owned());
 
     // Nothing stored and no network: an error.
@@ -372,8 +376,8 @@ struct Fixed(
 );
 
 impl Source for Fixed {
-    fn rows(&self) -> Result<Vec<Row>, String> {
-        Ok(rows(&[2]))
+    fn rows(&self) -> Result<Refresh, String> {
+        Ok(rows(&[2]).into())
     }
     fn link(&self, _: u64) -> Option<Result<Option<String>, String>> {
         *self.1.lock().unwrap() += 1;
@@ -1652,4 +1656,30 @@ fn rows_of_other_shapes_scroll_by_their_height_and_keep_focus_in_place() {
             .art(Shape::Wide, &browser.rows[2].films[5])
             .is_none()
     );
+}
+
+#[test]
+fn rows_missing_a_page_are_shown_but_read_again_next_visit() {
+    let cache = cache("partial");
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let partial = || {
+        Ok(Refresh {
+            rows: rows(&[2]),
+            complete: false,
+        })
+    };
+    let replies = load(&cache, &partial, now);
+    assert!(matches!(&replies[..], [Reply { rows: Ok(rows), stale: false }] if rows.len() == 1));
+    // A minute later they are an old copy: shown at once, then the Channel is read again.
+    let whole = || Ok(rows(&[2, 2]).into());
+    let replies = load(&cache, &whole, now + Duration::from_secs(60));
+    assert!(matches!(
+        &replies[..],
+        [Reply { rows: Ok(old), stale: true }, Reply { rows: Ok(new), stale: false }]
+            if old.len() == 1 && new.len() == 2
+    ));
+    // The whole rows are kept as fresh.
+    let offline = || Err("offline".to_owned());
+    let replies = load(&cache, &offline, now + Duration::from_secs(120));
+    assert!(matches!(&replies[..], [Reply { rows: Ok(rows), stale: false }] if rows.len() == 2));
 }
