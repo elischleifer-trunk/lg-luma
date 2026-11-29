@@ -2239,11 +2239,34 @@ impl State {
                 },
             });
         }
+        // Results that change while one of them is focused (credits are still loading): the
+        // film stays focused and on screen, wherever it has moved to. A new search has the
+        // field focused instead, and starts at the top.
+        let focused = match (&browser.detail, &self.focus) {
+            (Some(detail), _) => Some(detail.film.id.clone()),
+            (None, Target::Film(row, card)) => browser.film(*row, *card).map(|f| f.id.clone()),
+            _ => None,
+        };
         browser.above = None;
         browser.first_row = 0;
         browser.first_card = vec![0; rows.len()];
         browser.rows = rows;
-        browser.settle();
+        let found = focused.and_then(|id| {
+            browser.rows.iter().enumerate().find_map(|(r, row)| {
+                let c = row.films.iter().position(|film| film.id == id)?;
+                Some((r, c))
+            })
+        });
+        // The focused film is gone: the top of the results, so Back from an open page does
+        // not land on some other film.
+        let (row, card) = found.unwrap_or((0, 0));
+        browser.reveal(row, card);
+        match &mut browser.detail {
+            Some(detail) => (detail.row, detail.card) = (row, card),
+            None if found.is_some() => self.focus = Target::Film(row, card),
+            None => {}
+        }
+        self.criterion.settle();
         // Results replace each other as typing goes on: a focused one may no longer exist.
         if self.criterion_open() {
             self.reconcile_criterion_focus();

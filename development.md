@@ -721,7 +721,9 @@ Toshirō Mifune.
 While a search is typed, its results replace `Browser::rows`: one row of title matches
 ("Films matching …"), then one row per person found ("Directed by …", "With …") holding their
 films in catalog order. Results that come out the same (more credits arrived) are left as they
-are scrolled and focused. The Channel's rows wait in `Browser::channel` with their scroll and
+are scrolled and focused; when they do change under a focused film — credits are still being
+read while someone browses — that film keeps the focus and is revealed where it has moved to,
+and an open detail page's `row`/`card` move with it, so Back returns to the film itself. The Channel's rows wait in `Browser::channel` with their scroll and
 focus; new rows from the worker update that copy. Like renaming a camera, the keyboard takes the screen's overlay
 (`Browser::typing` holds the screen's Back target) and the screen stays drawn behind it, so on
 the TV the results show above LG's keyboard as they change.

@@ -1469,7 +1469,7 @@ fn titles_and_people_share_the_results() {
 }
 
 #[test]
-fn credits_arriving_during_a_search_add_rows_without_moving_the_focus() {
+fn credits_arriving_during_a_search_keep_the_focused_film() {
     let mut state = searching(&[3]);
     state.text("seven");
     state.submit_text_input();
@@ -1478,6 +1478,36 @@ fn credits_arriving_during_a_search_add_rows_without_moving_the_focus() {
     // Credits that change nothing on screen leave it be.
     state.accept_criterion_people(people(&ids(), &credits()));
     assert_eq!(state.focus, Target::Film(0, 1));
+    // Credits that move a focused film: it stays focused, wherever it moved to.
+    state.back();
+    state.activate();
+    let mut films = catalog();
+    films.push(listed(9, "Kurosawa's Way", "", 2.));
+    state.accept_criterion_catalog(indexing(films, true));
+    state.set_editing_text("kurosawa");
+    assert_eq!(
+        titles(&state.criterion.rows[1].films),
+        ["Seven Samurai", "Ran"]
+    );
+    state.submit_text_input();
+    state.direction(Direction::Down, &[]);
+    state.direction(Direction::Right, &[]);
+    assert_eq!(state.focus, Target::Film(1, 1));
+    assert_eq!(state.criterion.film(1, 1).unwrap().title, "Ran");
+    // *Seven Samurai*'s credits are no longer known: *Ran* moves up the row, with it.
+    let mut fewer = credits();
+    fewer.remove(&2);
+    state.accept_criterion_people(people(&ids(), &fewer));
+    assert_eq!(titles(&state.criterion.rows[1].films), ["Ran"]);
+    assert_eq!(state.focus, Target::Film(1, 0));
+    // An open film page follows it too, so Back returns to the film itself.
+    state.activate();
+    assert_eq!(state.criterion.detail.as_ref().unwrap().film.title, "Ran");
+    state.accept_criterion_people(people(&ids(), &credits()));
+    assert_eq!(titles(&state.criterion.rows[1].films).len(), 2);
+    state.back();
+    assert_eq!(state.focus, Target::Film(1, 1));
+    assert_eq!(state.criterion.film(1, 1).unwrap().title, "Ran");
     // The films a person made are no longer listed: no empty row.
     state.back();
     state.activate();
