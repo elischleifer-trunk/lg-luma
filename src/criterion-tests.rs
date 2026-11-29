@@ -931,15 +931,27 @@ fn tmdb_catalog_reads_every_page_and_keeps_films_without_a_still() {
     assert_eq!(tmdb_catalog(&failing), Err("TMDB: offline".into()));
 }
 
-/// Every reply `load_catalog` gives, in order.
+/// Every reply `load_catalog` gives, in order, each with whether the copy is still fresh.
 fn loaded(
     cache: &DiskCache,
     fetch: &dyn Fn() -> Result<Catalog, String>,
     now: SystemTime,
 ) -> Vec<(Vec<Listed>, bool)> {
+    aged(cache, fetch, now)
+        .into_iter()
+        .map(|(films, fresh_for)| (films, fresh_for.is_some()))
+        .collect()
+}
+
+/// Every reply `load_catalog` gives, with how long each copy stays fresh.
+fn aged(
+    cache: &DiskCache,
+    fetch: &dyn Fn() -> Result<Catalog, String>,
+    now: SystemTime,
+) -> Vec<(Vec<Listed>, Option<Duration>)> {
     let mut replies = Vec::new();
-    load_catalog(cache, fetch, now, &mut |films, fresh| {
-        replies.push((films, fresh))
+    load_catalog(cache, fetch, now, &mut |films, fresh_for| {
+        replies.push((films, fresh_for))
     });
     replies
 }
@@ -1022,12 +1034,43 @@ fn a_partial_catalog_is_not_kept_and_does_not_replace_a_longer_one() {
     assert_eq!(loaded(&cache, &partial, later), [(catalog(), false)]);
 }
 
-/// The catalog as the worker sends it.
+/// The catalog as the worker sends it: a fresh copy has its whole life left.
 fn indexing(films: Vec<Listed>, fresh: bool) -> Indexing {
     Indexing {
         films: index(films),
-        fresh,
+        fresh_for: fresh.then_some(CATALOG_FRESH),
     }
+}
+
+#[test]
+fn a_catalog_reread_from_disk_keeps_its_own_age() {
+    let cache = cache("catalog-age");
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let full = || {
+        Ok(Catalog {
+            films: catalog(),
+            complete: true,
+        })
+    };
+    assert_eq!(aged(&cache, &full, now)[0].1, Some(CATALOG_FRESH));
+    // Read again most of a day later: what is left of the day, not another whole one, so
+    // carrying a credits run on does not put off the next read from TMDB.
+    let later = now + Duration::from_secs(23 * 3600);
+    assert_eq!(
+        aged(&cache, &full, later)[0].1,
+        Some(Duration::from_secs(3600))
+    );
+    // The screen counts from that, so the visit after it asks for a new catalog.
+    let mut state = opened(&[3]);
+    assert!(state.criterion_catalog_requested());
+    state.accept_criterion_catalog(Indexing {
+        films: index(catalog()),
+        fresh_for: Some(Duration::from_secs(0)),
+    });
+    state.accept_criterion_people(credited_people(Vec::new()));
+    state.back();
+    state.open_criterion();
+    assert!(state.criterion_catalog_requested());
 }
 
 #[test]
@@ -1480,7 +1523,10 @@ fn credited_without(cache: &DiskCache, films: &[u64]) -> (Vec<(usize, bool)>, Ve
 #[test]
 fn a_director_or_actor_typed_gives_rows_of_their_films() {
     let mut state = searching(&[3]);
+    // The field names what it searches, so the first people known redraw it.
+    state.dirty = false;
     state.accept_criterion_people(credited_people(people(&ids(), &credits())));
+    assert!(state.dirty, "the search field follows the people known");
     state.text("kurosawa");
     let headings: Vec<_> = state.criterion.rows.iter().map(|r| &r.title).collect();
     assert_eq!(headings, ["Directed by Akira Kurosawa"]);
@@ -1574,6 +1620,13 @@ fn credits_arriving_during_a_search_keep_the_focused_film() {
     state.back();
     assert_eq!(state.focus, Target::Film(1, 1));
     assert_eq!(state.criterion.film(1, 1).unwrap().title, "Ran");
+    // The focused film goes from the results altogether: the first result takes the focus,
+    // not whatever film now sits at its index.
+    state.accept_criterion_people(credited_people(super::people(&[], &credits())));
+    let headings: Vec<_> = state.criterion.rows.iter().map(|r| &r.title).collect();
+    assert_eq!(headings, ["Films matching “kurosawa”"]);
+    assert_eq!(state.focus, Target::Film(0, 0));
+    assert_eq!(state.criterion.film(0, 0).unwrap().title, "Kurosawa's Way");
     // The films a person made are no longer listed: no empty row.
     state.back();
     state.activate();

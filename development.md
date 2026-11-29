@@ -714,7 +714,9 @@ read is stored and sent to the screen every `CREDITS_KEPT_EVERY` films; a film t
 asked about at the next visit, and `CREDIT_FAILURES` failures end the run. Each reply says
 whether every film's credits are known (`Credited::complete`); while they are not,
 `open_criterion` asks the worker again even though the catalog is still fresh, so a run cut
-short carries on at the next visit (the catalog itself then comes from disk). Without a TMDB
+short carries on at the next visit (the catalog itself then comes from disk, and
+`Indexing::fresh_for` carries that copy's own remaining life, so rereading it does not put
+off the next read from TMDB). Without a TMDB
 token there are no credits to wait for, so the reply is complete and the search field keeps
 its titles-only placeholder (`criterionSearch`, against `criterionSearchPeople` once people
 are known). A name matches when
