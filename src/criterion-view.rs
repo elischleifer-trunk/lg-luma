@@ -116,7 +116,16 @@ fn search_field(out: &mut Scene, state: &State, assets: &Assets, x: f32) -> Rect
     let style = text(22., 500, 0.);
     let (label, color) = if browser.query.is_empty() && browser.typing.is_none() {
         (
-            state.preferences.language.t("criterionSearch").to_owned(),
+            state
+                .preferences
+                .language
+                .t(if browser.people.is_empty() {
+                    // Without a TMDB token, or until credits are read, only titles match.
+                    "criterionSearch"
+                } else {
+                    "criterionSearchPeople"
+                })
+                .to_owned(),
             if focused {
                 c(0x20232a, 0.7)
             } else {

@@ -983,7 +983,7 @@ pub struct Service {
     /// The whole catalog for search; empty when it cannot be had.
     pub indexed: mpsc::Receiver<Indexing>,
     /// The Channel's directors and actors for search, again as more credits are read.
-    pub people: mpsc::Receiver<Vec<Person>>,
+    pub people: mpsc::Receiver<Credited>,
     pub resolved: mpsc::Receiver<Resolved>,
     pub described: mpsc::Receiver<Described>,
 }
@@ -1171,8 +1171,8 @@ impl Service {
                         complete,
                         &|| source.credits(),
                         SystemTime::now(),
-                        &mut |people| {
-                            let _ = credited.send(people);
+                        &mut |people, complete| {
+                            let _ = credited.send(Credited { people, complete });
                         },
                     );
                 }
@@ -1324,6 +1324,14 @@ fn load(
     replies
 }
 
+/// The Channel's people for search, and whether every film's credits are known: an
+/// unfinished run is carried on at the next visit, even while the catalog is still fresh.
+#[derive(Debug)]
+pub struct Credited {
+    pub people: Vec<Person>,
+    pub complete: bool,
+}
+
 /// The catalog for search, split into words, and whether it can be kept for a day: a fresh
 /// copy needs no new request until then.
 #[derive(Debug)]
@@ -1385,7 +1393,7 @@ fn load_people<'a>(
     complete: bool,
     open: &dyn Fn() -> Result<CreditsOf<'a>, String>,
     now: SystemTime,
-    reply: &mut dyn FnMut(Vec<Person>),
+    reply: &mut dyn FnMut(Vec<Person>, bool),
 ) {
     if films.is_empty() {
         return;
@@ -1405,8 +1413,10 @@ fn load_people<'a>(
         known.retain(|film, _| listed.contains(film));
         dropped = known.len() != before;
     }
+    let whole = |known: &HashMap<u64, Credits>| films.iter().all(|film| known.contains_key(film));
     if !known.is_empty() {
-        reply(people(films, &known));
+        let complete = whole(&known);
+        reply(people(films, &known), complete);
     }
     if missing.is_empty() {
         if dropped {
@@ -1418,6 +1428,8 @@ fn load_people<'a>(
         Ok(fetch) => fetch,
         Err(error) => {
             crate::telemetry::log_info!("criterion", "credits: {error}");
+            // Without a TMDB token there are no credits to wait for.
+            reply(people(films, &known), true);
             return;
         }
     };
@@ -1457,15 +1469,17 @@ fn load_people<'a>(
             if unkept == CREDITS_KEPT_EVERY {
                 unkept = 0;
                 cache.put(PEOPLE_KEY, &known, now);
-                reply(people(films, &known));
+                let complete = whole(&known);
+                reply(people(films, &known), complete);
             }
         }
     });
     if unkept > 0 || dropped {
         cache.put(PEOPLE_KEY, &known, now);
     }
-    if unkept > 0 {
-        reply(people(films, &known));
+    if unkept > 0 || !whole(&known) {
+        let complete = whole(&known);
+        reply(people(films, &known), complete);
     }
     let failed = failures.into_inner();
     if failed > 0 {
@@ -1561,6 +1575,8 @@ pub struct Browser {
     catalog_requested: bool,
     /// When a fresh catalog arrived: until it is a day old, visits ask for none.
     catalog_fresh: Option<Instant>,
+    /// Every film's credits are known: until then, each visit carries the run on.
+    people_complete: bool,
     /// The Channel's rows, where they were scrolled and what was focused, put aside while
     /// search results take their place.
     channel: Option<Channel>,
@@ -1744,9 +1760,12 @@ impl State {
         self.pressed = None;
         let browser = &mut self.criterion;
         browser.requested = true;
-        browser.catalog_requested = browser
-            .catalog_fresh
-            .is_none_or(|at| crate::clock::now().saturating_duration_since(at) >= CATALOG_FRESH);
+        // A fresh catalog is not asked for again for a day; credits cut short by TMDB are
+        // carried on at once, which reads that catalog from disk.
+        browser.catalog_requested = !browser.people_complete
+            || browser.catalog_fresh.is_none_or(|at| {
+                crate::clock::now().saturating_duration_since(at) >= CATALOG_FRESH
+            });
         browser.error = None;
         browser.loading = browser.rows.is_empty();
         browser.failed.clear();
@@ -2223,8 +2242,10 @@ impl State {
             });
         }
         // The same results (more credits arrived, or a space was typed): they stay as they
-        // are scrolled and focused.
+        // are scrolled and focused. The field and the nothing-found message still show what
+        // was typed, so the screen is drawn again.
         if browser.channel.is_some() && rows == browser.rows {
+            self.dirty = true;
             return;
         }
         if browser.channel.is_none() {
@@ -2319,8 +2340,9 @@ impl State {
     }
 
     /// The Channel's directors and actors from the catalog worker.
-    pub fn accept_criterion_people(&mut self, people: Vec<Person>) {
+    pub fn accept_criterion_people(&mut self, Credited { people, complete }: Credited) {
         self.criterion.people = people;
+        self.criterion.people_complete = complete;
         if self.criterion.searching() {
             self.criterion_search_changed();
         }

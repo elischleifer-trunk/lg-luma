@@ -711,7 +711,13 @@ reply) and keeps up to `DIRECTOR_LIMIT` directors and `CAST_LIMIT` top-billed ca
 `criterion-cache` under `criterion:people`. Credits are kept until the film leaves the Channel
 (dropped only against a complete catalog), so later visits ask only about new films. What is
 read is stored and sent to the screen every `CREDITS_KEPT_EVERY` films; a film that fails is
-asked about at the next visit, and `CREDIT_FAILURES` failures end the run. A name matches when
+asked about at the next visit, and `CREDIT_FAILURES` failures end the run. Each reply says
+whether every film's credits are known (`Credited::complete`); while they are not,
+`open_criterion` asks the worker again even though the catalog is still fresh, so a run cut
+short carries on at the next visit (the catalog itself then comes from disk). Without a TMDB
+token there are no credits to wait for, so the reply is complete and the search field keeps
+its titles-only placeholder (`criterionSearch`, against `criterionSearchPeople` once people
+are known). A name matches when
 the text starts it, has its whole words, or begins one of its words (tiers 0 to 3; never text
 inside a word, and never one letter), best tier first, then whoever has the most films on the
 Channel, up to `PEOPLE_LIMIT` people. Someone who directs and acts is listed once for each.
