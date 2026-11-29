@@ -333,13 +333,8 @@ spacing don't matter ("toshiro" finds Toshirō Mifune), and a film's original ti
 and again to the rows as you left them. Search reads the Channel's whole catalog from TMDB
 (about 3,000 films) at most once a day, so typing costs no metered calls; without a TMDB token
 it covers only the titles of the films in the rows. Directors and actors come from each film's
-<<<<<<< HEAD
 TMDB credits, read once per film in the background; the films read so far are searchable
 meanwhile, and a run cut short carries on the next time the screen is opened. Play opens the film in a small player app that Luma installs the first time it is
-=======
-TMDB credits, read once per film in the background (a few minutes the first time the screen is
-opened; the films found so far are searchable meanwhile). Play opens the film in a small player app that Luma installs the first time it is
->>>>>>> origin/main
 needed: the Channel's web player, full screen, with the remote's play, pause and skip keys. Back
 returns to the film's page, and again to the grid. While the film loads, a black screen with the Channel's mark hides its web pages; it
 lifts when the film plays, or after 20 seconds, or when the Channel needs you to sign in by hand.

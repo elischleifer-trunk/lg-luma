@@ -1332,6 +1332,22 @@ fn people_are_found_by_name_with_their_films_most_popular_first() {
     assert_eq!(names, ["Jacques Demy", "Catherine Deneuve"]);
     let names: Vec<_> = found("ta", &people).into_iter().map(|p| p.1).collect();
     assert_eq!(names, ["Takashi Shimura", "Tatsuya Nakadai"]);
+    // A lowercased Turkish "İ" leaves a combining dot, which must not split the name.
+    let turkish = HashMap::from([(
+        2,
+        Credits {
+            directors: vec![person(109, "İlker Çatak")],
+            cast: Vec::new(),
+        },
+    )]);
+    let turkish = super::people(&ids(), &turkish);
+    for query in ["ilker", "ilker c", "catak"] {
+        assert_eq!(
+            found(query, &turkish).first().map(|p| p.1.as_str()),
+            Some("İlker Çatak"),
+            "{query}"
+        );
+    }
     // Text inside a name, or one letter, finds nobody.
     assert!(found("osawa", &people).is_empty());
     assert!(found("k", &people).is_empty());
