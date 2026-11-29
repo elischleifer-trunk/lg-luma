@@ -703,9 +703,26 @@ and original title, with a word begun mid-title ("umbr" in _The Umbrellas of Che
 above text inside a word, then TMDB popularity, capped at `RESULT_LIMIT`. Without a TMDB
 token the films in the rows are searched instead.
 
-While a search is typed, its results replace `Browser::rows`, chunked four to a row, and the
-Channel's rows wait in `Browser::channel` with their scroll and focus; new rows from the worker
-update that copy. Like renaming a camera, the keyboard takes the screen's overlay
+Directors and actors are searched the same way, from a second local index
+(`criterion::people`, `search_people`). TMDB's discover pages carry no credits, so after the
+catalog the same worker reads `/3/movie/<id>/credits` for each film it has none for
+(`load_people`: `CREDIT_WORKERS` requests at once, most popular films first, about 11 KB a
+reply) and keeps up to `DIRECTOR_LIMIT` directors and `CAST_LIMIT` top-billed cast per film in
+`criterion-cache` under `criterion:people`. Credits are kept until the film leaves the Channel
+(dropped only against a complete catalog), so later visits ask only about new films. What is
+read is stored and sent to the screen every `CREDITS_KEPT_EVERY` films; a film that fails is
+asked about at the next visit, and `CREDIT_FAILURES` failures end the run. A name matches when
+the text starts it, has its whole words, or begins one of its words (tiers 0 to 3; never text
+inside a word, and never one letter), best tier first, then whoever has the most films on the
+Channel, up to `PEOPLE_LIMIT` people. Someone who directs and acts is listed once for each.
+`relevance::fold` removes the accents of every accented Latin letter, so "toshiro" finds
+Toshirō Mifune.
+
+While a search is typed, its results replace `Browser::rows`: one row of title matches
+("Films matching …"), then one row per person found ("Directed by …", "With …") holding their
+films in catalog order. Results that come out the same (more credits arrived) are left as they
+are scrolled and focused. The Channel's rows wait in `Browser::channel` with their scroll and
+focus; new rows from the worker update that copy. Like renaming a camera, the keyboard takes the screen's overlay
 (`Browser::typing` holds the screen's Back target) and the screen stays drawn behind it, so on
 the TV the results show above LG's keyboard as they change.
 

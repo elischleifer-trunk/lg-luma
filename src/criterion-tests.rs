@@ -1307,7 +1307,7 @@ fn results_follow_each_keystroke_and_nothing_found_says_so() {
 }
 
 #[test]
-fn many_results_wrap_four_to_a_row() {
+fn many_title_results_share_one_row() {
     let mut state = opened(&[3]);
     let many: Vec<Listed> = (0..10)
         .map(|n| listed(n, &format!("Seven {n}"), "", 10. - n as f64))
@@ -1317,12 +1317,305 @@ fn many_results_wrap_four_to_a_row() {
     state.activate();
     state.text("seven");
     let sizes: Vec<_> = state.criterion.rows.iter().map(|r| r.films.len()).collect();
-    assert_eq!(sizes, [4, 4, 2]);
-    assert!(state.criterion.rows[1].title.is_empty());
+    assert_eq!(sizes, [10]);
+    state.submit_text_input();
+    for _ in 0..6 {
+        state.direction(Direction::Right, &[]);
+    }
+    assert_eq!(state.focus, Target::Film(0, 6));
+    assert_eq!(state.criterion.first_card(0), 3, "the row scrolls");
+}
+
+// ---- People ---------------------------------------------------------------------------------
+
+fn person(id: u64, name: &str) -> (u64, String) {
+    (id, name.into())
+}
+
+/// Who made the films in [`catalog`].
+fn credits() -> HashMap<u64, Credits> {
+    let kurosawa = person(100, "Akira Kurosawa");
+    let mifune = person(101, "Toshirō Mifune");
+    HashMap::from([
+        (
+            2,
+            Credits {
+                directors: vec![kurosawa.clone()],
+                cast: vec![mifune.clone(), person(102, "Takashi Shimura")],
+            },
+        ),
+        (
+            3,
+            Credits {
+                directors: vec![person(103, "Ingmar Bergman")],
+                cast: vec![person(104, "Max von Sydow")],
+            },
+        ),
+        (
+            5,
+            Credits {
+                // Directs and stars: found as either.
+                directors: vec![person(105, "Buster Keaton")],
+                cast: vec![person(105, "Buster Keaton")],
+            },
+        ),
+        (
+            6,
+            Credits {
+                directors: vec![kurosawa],
+                cast: vec![person(106, "Tatsuya Nakadai")],
+            },
+        ),
+        (
+            7,
+            Credits {
+                directors: vec![person(107, "Jacques Demy")],
+                cast: vec![person(108, "Catherine Deneuve")],
+            },
+        ),
+    ])
+}
+
+fn ids() -> Vec<u64> {
+    catalog().iter().filter_map(|film| film.film.tmdb).collect()
+}
+
+fn found(query: &str, people: &[Person]) -> Vec<(Role, String, Vec<u64>)> {
+    search_people(query, people)
+        .into_iter()
+        .map(|person| (person.role, person.name.clone(), person.films.clone()))
+        .collect()
+}
+
+#[test]
+fn tmdb_gives_a_films_directors_and_top_billed_cast() {
+    let cast: Vec<Value> = (0..10)
+        .map(|n| serde_json::json!({"id": 200 + n, "name": format!("Actor {n}")}))
+        .collect();
+    let get = |path: &str, _: &[(&'static str, String)]| {
+        assert_eq!(path, "/3/movie/346/credits");
+        Ok(serde_json::json!({
+            "cast": cast,
+            "crew": [
+                {"id": 1, "name": "Asakazu Nakai", "job": "Director of Photography"},
+                {"id": 100, "name": "Akira  Kurosawa", "job": "Director"},
+                {"id": 100, "name": "Akira Kurosawa", "job": "Director"},
+                {"name": "Nobody", "job": "Director"},
+            ],
+        }))
+    };
+    let credits = tmdb_credits(&get, 346).unwrap();
+    assert_eq!(credits.directors, [person(100, "Akira Kurosawa")]);
+    assert_eq!(credits.cast.len(), CAST_LIMIT);
+    assert_eq!(credits.cast[0], person(200, "Actor 0"));
+}
+
+#[test]
+fn people_are_found_by_name_with_their_films_most_popular_first() {
+    let people = people(&ids(), &credits());
+    // A surname, a name begun, and accents left out all find them.
+    let kurosawa = (Role::Director, "Akira Kurosawa".to_owned(), vec![2, 6]);
+    for query in ["kurosawa", "kuro", "akira k"] {
+        assert_eq!(found(query, &people), std::slice::from_ref(&kurosawa));
+    }
+    assert_eq!(
+        found("toshiro", &people),
+        [(Role::Actor, "Toshirō Mifune".to_owned(), vec![2])]
+    );
+    // Someone who directs and acts has a row for each.
+    assert_eq!(
+        found("keaton", &people),
+        [
+            (Role::Director, "Buster Keaton".to_owned(), vec![5]),
+            (Role::Actor, "Buster Keaton".to_owned(), vec![5]),
+        ]
+    );
+    // A name the text starts before a word it begins; then whoever has the most films.
+    let names: Vec<_> = found("de", &people).into_iter().map(|p| p.1).collect();
+    assert_eq!(names, ["Jacques Demy", "Catherine Deneuve"]);
+    let names: Vec<_> = found("ta", &people).into_iter().map(|p| p.1).collect();
+    assert_eq!(names, ["Takashi Shimura", "Tatsuya Nakadai"]);
+    // Text inside a name, or one letter, finds nobody.
+    assert!(found("osawa", &people).is_empty());
+    assert!(found("k", &people).is_empty());
+    assert!(found("", &people).is_empty());
+}
+
+#[test]
+fn people_rows_are_capped() {
+    let credits: HashMap<u64, Credits> = (0..20)
+        .map(|n| {
+            let cast = vec![person(n, &format!("John {n}"))];
+            (
+                n,
+                Credits {
+                    directors: Vec::new(),
+                    cast,
+                },
+            )
+        })
+        .collect();
+    let films: Vec<u64> = (0..20).collect();
+    assert_eq!(
+        search_people("john", &people(&films, &credits)).len(),
+        PEOPLE_LIMIT
+    );
+}
+
+/// Every reply `load_people` gives, as how many people each holds, and the films it asked
+/// TMDB about.
+fn credited(
+    cache: &DiskCache,
+    films: &[u64],
+    complete: bool,
+    fetch: &(dyn Fn(u64) -> Result<Credits, String> + Sync),
+) -> (Vec<usize>, Vec<u64>) {
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let asked = std::sync::Mutex::new(Vec::new());
+    let mut replies = Vec::new();
+    load_people(
+        cache,
+        films,
+        complete,
+        &|| {
+            Ok(Box::new(|film| {
+                asked.lock().unwrap().push(film);
+                fetch(film)
+            }))
+        },
+        now,
+        &mut |people| replies.push(people.len()),
+    );
+    let mut asked = asked.into_inner().unwrap();
+    asked.sort();
+    (replies, asked)
+}
+
+#[test]
+fn credits_are_read_once_a_film_and_kept() {
+    let cache = cache("people");
+    let all = credits();
+    let fetch = |film: u64| Ok(all.get(&film).cloned().unwrap_or_default());
+    // The first visit asks about every film, those nobody is known for included.
+    let (replies, asked) = credited(&cache, &ids(), true, &fetch);
+    assert_eq!(replies, [people(&ids(), &all).len()]);
+    assert_eq!(asked, ids());
+    // After that they come from disk.
+    let (replies, asked) = credited(&cache, &ids(), true, &fetch);
+    assert_eq!((replies.len(), asked), (1, vec![]));
+    // A film new to the Channel is the only one asked about: what is on disk comes first.
+    let mut more = ids();
+    more.push(9);
+    let (replies, asked) = credited(&cache, &more, true, &fetch);
+    assert_eq!((replies.len(), asked), (2, vec![9]));
+    // Films that left the Channel are dropped once the whole catalog is known...
+    let (_, asked) = credited(&cache, &[2, 3], false, &fetch);
+    assert!(asked.is_empty());
+    let (_, asked) = credited(&cache, &ids(), false, &fetch);
+    assert!(asked.is_empty(), "a partial catalog drops nothing");
+    credited(&cache, &[2, 3], true, &fetch);
+    // ...and asked about again if they return.
+    let (_, asked) = credited(&cache, &[2, 3, 6], true, &fetch);
+    assert_eq!(asked, [6]);
+}
+
+#[test]
+fn credits_that_fail_are_tried_again_and_tmdb_away_ends_the_run() {
+    let cache = cache("people-failures");
+    let all = credits();
+    // One film fails: the rest are kept, and it alone is asked about next time.
+    let flaky = |film: u64| match film {
+        3 => Err("HTTP 500".to_owned()),
+        film => Ok(all.get(&film).cloned().unwrap_or_default()),
+    };
+    let (replies, _) = credited(&cache, &ids(), true, &flaky);
+    assert_eq!(replies.len(), 1);
+    let (_, asked) = credited(&cache, &ids(), true, &flaky);
+    assert_eq!(asked, [3]);
+    // TMDB away: not every film is asked about, and nobody is offered.
+    let cache = self::cache("people-away");
+    let films: Vec<u64> = (0..500).collect();
+    let (replies, asked) = credited(&cache, &films, true, &|_| Err("offline".to_owned()));
+    assert!(replies.is_empty());
+    assert!(asked.len() < CREDIT_FAILURES + CREDIT_WORKERS + 1);
+    // No films (no catalog): nothing is asked.
+    let (replies, asked) = credited(&cache, &[], false, &|_| Err("offline".to_owned()));
+    assert!(replies.is_empty() && asked.is_empty());
+}
+
+#[test]
+fn a_director_or_actor_typed_gives_rows_of_their_films() {
+    let mut state = searching(&[3]);
+    state.accept_criterion_people(people(&ids(), &credits()));
+    state.text("kurosawa");
+    let headings: Vec<_> = state.criterion.rows.iter().map(|r| &r.title).collect();
+    assert_eq!(headings, ["Directed by Akira Kurosawa"]);
+    assert_eq!(
+        titles(&state.criterion.rows[0].films),
+        ["Seven Samurai", "Ran"]
+    );
+    // Enter focuses the first of them; OK opens its page.
+    state.submit_text_input();
+    assert_eq!(state.focus, Target::Film(0, 0));
+    state.direction(Direction::Right, &[]);
+    state.activate();
+    assert_eq!(state.criterion.detail.as_ref().unwrap().film.title, "Ran");
+    state.back();
+    state.back();
+    assert_eq!(state.focus, Target::CriterionSearch);
+    // Title matches come first, then directors and actors.
+    state.activate();
+    state.set_editing_text("se");
+    let headings: Vec<_> = state.criterion.rows.iter().map(|r| &r.title).collect();
+    assert_eq!(headings, ["Films matching “se”"]);
+    state.set_editing_text("ran");
+    assert_eq!(state.criterion.rows.len(), 1);
+    state.set_editing_text("max");
+    let headings: Vec<_> = state.criterion.rows.iter().map(|r| &r.title).collect();
+    assert_eq!(headings, ["With Max von Sydow"]);
+    assert_eq!(titles(&state.criterion.rows[0].films), ["The Seventh Seal"]);
+    state.set_editing_text("keaton");
+    let headings: Vec<_> = state.criterion.rows.iter().map(|r| &r.title).collect();
+    assert_eq!(
+        headings,
+        ["Directed by Buster Keaton", "With Buster Keaton"]
+    );
+}
+
+#[test]
+fn titles_and_people_share_the_results() {
+    let mut state = searching(&[3]);
+    let mut films = catalog();
+    films.push(listed(9, "Kurosawa's Way", "", 2.));
+    state.accept_criterion_catalog(indexing(films, true));
+    state.accept_criterion_people(people(&ids(), &credits()));
+    state.text("kurosawa");
+    let headings: Vec<_> = state.criterion.rows.iter().map(|r| &r.title).collect();
+    assert_eq!(
+        headings,
+        ["Films matching “kurosawa”", "Directed by Akira Kurosawa"]
+    );
     state.submit_text_input();
     state.direction(Direction::Down, &[]);
-    state.direction(Direction::Down, &[]);
-    assert_eq!(state.focus, Target::Film(2, 0));
+    assert_eq!(state.focus, Target::Film(1, 0));
+}
+
+#[test]
+fn credits_arriving_during_a_search_add_rows_without_moving_the_focus() {
+    let mut state = searching(&[3]);
+    state.text("seven");
+    state.submit_text_input();
+    state.direction(Direction::Right, &[]);
+    assert_eq!(state.focus, Target::Film(0, 1));
+    // Credits that change nothing on screen leave it be.
+    state.accept_criterion_people(people(&ids(), &credits()));
+    assert_eq!(state.focus, Target::Film(0, 1));
+    // The films a person made are no longer listed: no empty row.
+    state.back();
+    state.activate();
+    state.accept_criterion_catalog(indexing(catalog()[..1].to_vec(), true));
+    state.text("kurosawa");
+    assert!(state.criterion.rows.is_empty());
 }
 
 #[test]

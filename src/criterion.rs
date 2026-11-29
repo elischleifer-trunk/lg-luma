@@ -92,6 +92,18 @@ const CATALOG_FRESH: Duration = Duration::from_secs(24 * 3600);
 const CATALOG_PAGES: u64 = 500;
 /// Search results shown, best first.
 pub const RESULT_LIMIT: usize = 48;
+const PEOPLE_KEY: &str = "criterion:people";
+/// A film's directors and top-billed cast that search knows.
+const DIRECTOR_LIMIT: usize = 3;
+const CAST_LIMIT: usize = 6;
+/// Directors and actors given a row of their own in search results.
+pub const PEOPLE_LIMIT: usize = 6;
+/// Films whose credits are read from TMDB at once: well under its 50 requests a second.
+const CREDIT_WORKERS: usize = 3;
+/// Credits read are kept, and searched, this often while the rest are read.
+const CREDITS_KEPT_EVERY: usize = 400;
+/// TMDB away or refusing: the rest wait for the next visit.
+const CREDIT_FAILURES: usize = 20;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Film {
@@ -1290,6 +1302,121 @@ pub fn search(query: &str, films: &[Indexed]) -> Vec<Film> {
         .collect()
 }
 
+// ---- People ---------------------------------------------------------------------------------
+
+/// Who made a film, as search matches them: (TMDB's person ID, name), in billing order.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Credits {
+    pub directors: Vec<(u64, String)>,
+    pub cast: Vec<(u64, String)>,
+}
+
+/// A film's directors and top-billed cast from TMDB.
+pub fn tmdb_credits(get: &TmdbGet, id: u64) -> Result<Credits, String> {
+    let credits = get(&format!("/3/movie/{id}/credits"), &[])?;
+    let people = |list: &Value, filter: &dyn Fn(&Value) -> bool, limit: usize| {
+        let mut people: Vec<(u64, String)> = Vec::new();
+        for entry in list.as_array().into_iter().flatten() {
+            let (Some(id), Some(name)) = (entry["id"].as_u64(), entry["name"].as_str()) else {
+                continue;
+            };
+            let name = clean(name);
+            if !filter(entry) || name.is_empty() || people.iter().any(|(known, _)| *known == id) {
+                continue;
+            }
+            people.push((id, name));
+            if people.len() == limit {
+                break;
+            }
+        }
+        people
+    };
+    Ok(Credits {
+        directors: people(
+            &credits["crew"],
+            &|entry| entry["job"] == "Director",
+            DIRECTOR_LIMIT,
+        ),
+        cast: people(&credits["cast"], &|_| true, CAST_LIMIT),
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Role {
+    Director,
+    Actor,
+}
+
+/// A director or actor with films on the Channel, as search matches them. Someone who does
+/// both is listed once for each.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Person {
+    pub name: String,
+    pub role: Role,
+    /// TMDB's IDs of their films on the Channel, in the catalog's order: most popular first.
+    pub films: Vec<u64>,
+    words: Words,
+}
+
+/// The people in `credits` for `films` (TMDB IDs, in the catalog's order), their names split
+/// into words once.
+pub fn people(films: &[u64], credits: &HashMap<u64, Credits>) -> Vec<Person> {
+    let mut people: Vec<Person> = Vec::new();
+    let mut known: HashMap<(Role, u64), usize> = HashMap::new();
+    for film in films {
+        let Some(credits) = credits.get(film) else {
+            continue;
+        };
+        let directors = credits
+            .directors
+            .iter()
+            .map(|person| (Role::Director, person));
+        let cast = credits.cast.iter().map(|person| (Role::Actor, person));
+        for (role, (id, name)) in directors.chain(cast) {
+            let index = *known.entry((role, *id)).or_insert_with(|| {
+                people.push(Person {
+                    name: name.clone(),
+                    role,
+                    films: Vec::new(),
+                    words: Words::new(name),
+                });
+                people.len() - 1
+            });
+            people[index].films.push(*film);
+        }
+    }
+    people
+}
+
+/// The people whose name matches `query`, best first: by how it matches (a name it starts,
+/// its whole words in the name, then a word it begins: "kuro", "kurosawa" and "akira k" all
+/// find Akira Kurosawa), then those with the most films on the Channel. Text inside a word
+/// finds nobody, and neither does a single letter: either would match most of the Channel.
+pub fn search_people<'a>(query: &str, people: &'a [Person]) -> Vec<&'a Person> {
+    if query.chars().filter(|c| c.is_alphanumeric()).count() < 2 {
+        return Vec::new();
+    }
+    let query = Words::new(query);
+    let mut found: Vec<(u8, usize)> = people
+        .iter()
+        .enumerate()
+        .filter_map(|(index, person)| {
+            let rank = tier(&query, &person.words);
+            (rank <= 3).then_some((rank, index))
+        })
+        .collect();
+    found.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(people[b.1].films.len().cmp(&people[a.1].films.len()))
+            .then(a.1.cmp(&b.1))
+    });
+    found
+        .into_iter()
+        .take(PEOPLE_LIMIT)
+        .map(|(_, index)| &people[index])
+        .collect()
+}
+
 // ---- Finding a film's page ------------------------------------------------------------------
 
 /// The film's page on the Channel among Movie of the Night's streaming options.
@@ -1354,10 +1481,15 @@ pub struct Service {
     pub receiver: mpsc::Receiver<Reply>,
     /// The whole catalog for search; empty when it cannot be had.
     pub indexed: mpsc::Receiver<Indexing>,
+    /// The Channel's directors and actors for search, again as more credits are read.
+    pub people: mpsc::Receiver<Vec<Person>>,
     pub resolved: mpsc::Receiver<Resolved>,
     pub described: mpsc::Receiver<Described>,
     pub paged: mpsc::Receiver<Paged>,
 }
+
+/// Reads one film's credits by TMDB's ID.
+pub type CreditsOf<'a> = Box<dyn Fn(u64) -> Result<Credits, String> + Send + Sync + 'a>;
 
 /// Where the worker gets rows and links: the network, or a test's fixtures.
 pub trait Source: Send + Sync + 'static {
@@ -1365,6 +1497,11 @@ pub trait Source: Send + Sync + 'static {
     /// Every film on the Channel, for search. Fails without a TMDB token.
     fn catalog(&self) -> Result<Catalog, String> {
         Err("No catalog".into())
+    }
+    /// Something that reads one film's credits by TMDB's ID, from any thread. Fails without
+    /// a TMDB token.
+    fn credits(&self) -> Result<CreditsOf<'_>, String> {
+        Err("No credits".into())
     }
     /// None when no Movie of the Night key is stored.
     fn link(&self, tmdb: u64) -> Option<Result<Option<String>, String>>;
@@ -1418,6 +1555,26 @@ impl Source for Network {
                 .map_err(|e| format!("TMDB: {e}"))
         };
         tmdb_catalog(&get)
+    }
+
+    /// One client for every film, so its connections are reused.
+    fn credits(&self) -> Result<CreditsOf<'_>, String> {
+        let http = self.keys().tmdb_http().ok_or("No TMDB token")?;
+        Ok(Box::new(move |id| {
+            let get = |path: &str, query: &[(&'static str, String)]| {
+                let get = || http.get::<Value>(path, &Query(query.to_vec()));
+                match get() {
+                    // Asked too quickly: once more, after a pause.
+                    Err(crate::openapi::Error::Status { status: 429, .. }) => {
+                        std::thread::sleep(Duration::from_secs(1));
+                        get()
+                    }
+                    reply => reply,
+                }
+                .map_err(|e| format!("TMDB: {e}"))
+            };
+            tmdb_credits(&get, id)
+        }))
     }
 
     fn link(&self, tmdb: u64) -> Option<Result<Option<String>, String>> {
@@ -1502,6 +1659,7 @@ impl Service {
         // waiting behind it.
         let (catalog, catalog_requests) = mpsc::channel::<()>();
         let (catalogs, indexed) = mpsc::channel();
+        let (credited, people) = mpsc::channel();
         {
             let (source, cache) = (source.clone(), cache.clone());
             std::thread::spawn(move || {
@@ -1510,17 +1668,32 @@ impl Service {
                     while catalog_requests.try_recv().is_ok() {}
                     // Each copy goes as soon as it is had: an old one from disk is searched
                     // while TMDB is read again, which takes a minute on the TV.
+                    let mut latest: Vec<u64> = Vec::new();
+                    let mut complete = false;
                     load_catalog(
                         &cache,
                         &|| source.catalog(),
                         SystemTime::now(),
                         &mut |films, fresh| {
+                            latest = films.iter().filter_map(|film| film.film.tmdb).collect();
+                            complete = fresh;
                             // Split into words here, not on the SDL thread. Once Luma is
                             // quitting, nothing receives the reply.
                             let _ = catalogs.send(Indexing {
                                 films: index(films),
                                 fresh,
                             });
+                        },
+                    );
+                    // Then who made them, which is a request a film the first time.
+                    load_people(
+                        &cache,
+                        &latest,
+                        complete,
+                        &|| source.credits(),
+                        SystemTime::now(),
+                        &mut |people| {
+                            let _ = credited.send(people);
                         },
                     );
                 }
@@ -1571,6 +1744,7 @@ impl Service {
             catalog,
             receiver,
             indexed,
+            people,
             resolved,
             described,
             paged,
@@ -1783,6 +1957,111 @@ fn load_catalog(
     }
 }
 
+/// The Channel's directors and actors, for `films` (TMDB IDs, most popular first): those
+/// already on disk at once, then again as the credits of films new to the Channel are read
+/// from TMDB, a few at a time. Credits rarely change, so each film is asked about once; what
+/// is read is kept every [`CREDITS_KEPT_EVERY`] films, so a run cut short carries on from
+/// there. Films that fail are tried again at the next visit. With `complete` (the whole
+/// catalog is known), credits of films no longer on the Channel are dropped.
+fn load_people<'a>(
+    cache: &DiskCache,
+    films: &[u64],
+    complete: bool,
+    open: &dyn Fn() -> Result<CreditsOf<'a>, String>,
+    now: SystemTime,
+    reply: &mut dyn FnMut(Vec<Person>),
+) {
+    if films.is_empty() {
+        return;
+    }
+    let mut known = cache
+        .get::<HashMap<u64, Credits>>(PEOPLE_KEY, Duration::MAX, now)
+        .unwrap_or_default();
+    let missing: Vec<u64> = films
+        .iter()
+        .copied()
+        .filter(|film| !known.contains_key(film))
+        .collect();
+    let mut dropped = false;
+    if complete {
+        let listed: HashSet<u64> = films.iter().copied().collect();
+        let before = known.len();
+        known.retain(|film, _| listed.contains(film));
+        dropped = known.len() != before;
+    }
+    if !known.is_empty() {
+        reply(people(films, &known));
+    }
+    if missing.is_empty() {
+        if dropped {
+            cache.put(PEOPLE_KEY, &known, now);
+        }
+        return;
+    }
+    let fetch = match open() {
+        Ok(fetch) => fetch,
+        Err(error) => {
+            crate::telemetry::log_info!("criterion", "credits: {error}");
+            return;
+        }
+    };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failures = std::sync::atomic::AtomicUsize::new(0);
+    let (results, read) = mpsc::channel();
+    let mut unkept = 0;
+    std::thread::scope(|scope| {
+        for _ in 0..CREDIT_WORKERS.min(missing.len()) {
+            let results = results.clone();
+            let (next, failures, missing, fetch) = (&next, &failures, &missing, &fetch);
+            scope.spawn(move || {
+                use std::sync::atomic::Ordering::Relaxed;
+                while failures.load(Relaxed) < CREDIT_FAILURES {
+                    let Some(&film) = missing.get(next.fetch_add(1, Relaxed)) else {
+                        break;
+                    };
+                    match fetch(film) {
+                        Ok(credits) => {
+                            if results.send((film, credits)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            if failures.fetch_add(1, Relaxed) == 0 {
+                                crate::telemetry::log_warn!("criterion", "credits: {error}");
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        drop(results);
+        for (film, credits) in read {
+            known.insert(film, credits);
+            unkept += 1;
+            if unkept == CREDITS_KEPT_EVERY {
+                unkept = 0;
+                cache.put(PEOPLE_KEY, &known, now);
+                reply(people(films, &known));
+            }
+        }
+    });
+    if unkept > 0 || dropped {
+        cache.put(PEOPLE_KEY, &known, now);
+    }
+    if unkept > 0 {
+        reply(people(films, &known));
+    }
+    let failed = failures.into_inner();
+    if failed > 0 {
+        crate::telemetry::log_warn!(
+            "criterion",
+            "credits: {failed} films failed; {} of {} known",
+            known.len(),
+            films.len()
+        );
+    }
+}
+
 fn fetch(agent: &ureq::Agent, url: &str) -> Result<String, String> {
     let mut response = agent
         .get(url)
@@ -1857,6 +2136,10 @@ pub struct Browser {
     pub query: String,
     /// Every film on the Channel, for search; empty until loaded, or without a TMDB token.
     pub catalog: Vec<Indexed>,
+    /// Where each catalog film is in `catalog`, by TMDB's ID.
+    by_tmdb: HashMap<u64, usize>,
+    /// The Channel's directors and actors, for search; empty until their credits are read.
+    pub people: Vec<Person>,
     /// The main loop asks the catalog worker for the whole catalog.
     catalog_requested: bool,
     /// When a fresh catalog arrived: until it is a day old, visits ask for none.
@@ -2705,21 +2988,39 @@ impl State {
             search(&browser.query, &browser.catalog)
         };
         let language = self.preferences.language;
-        let heading = if films.is_empty() {
-            String::new()
-        } else {
-            language.format("criterionResults", &[("query", browser.query.trim())])
-        };
-        let rows: Vec<Row> = films
-            .chunks(VISIBLE_CARDS)
-            .enumerate()
-            .map(|(index, films)| {
-                Row::new(
-                    if index == 0 { heading.as_str() } else { "" },
-                    films.to_vec(),
-                )
-            })
-            .collect();
+        // A row of films by title, then a row for each director and actor found.
+        let mut rows = Vec::new();
+        if !films.is_empty() {
+            rows.push(Row::new(
+                language.format("criterionResults", &[("query", browser.query.trim())]),
+                films,
+            ));
+        }
+        for person in search_people(&browser.query, &browser.people) {
+            let films: Vec<Film> = person
+                .films
+                .iter()
+                .filter_map(|film| browser.catalog.get(*browser.by_tmdb.get(film)?))
+                .map(|film| film.listed.film.clone())
+                .take(FILM_LIMIT)
+                .collect();
+            if films.is_empty() {
+                continue;
+            }
+            let key = match person.role {
+                Role::Director => "criterionDirectedBy",
+                Role::Actor => "criterionWith",
+            };
+            rows.push(Row::new(
+                language.format(key, &[("name", &person.name)]),
+                films,
+            ));
+        }
+        // The same results (more credits arrived, or a space was typed): they stay as they
+        // are scrolled and focused.
+        if browser.channel.is_some() && rows == browser.rows {
+            return;
+        }
         if browser.channel.is_none() {
             browser.channel = Some(Channel {
                 rows: std::mem::take(&mut browser.rows),
@@ -2777,7 +3078,21 @@ impl State {
         if films.is_empty() && !self.criterion.catalog.is_empty() {
             return;
         }
-        self.criterion.catalog = films;
+        let browser = &mut self.criterion;
+        browser.by_tmdb = films
+            .iter()
+            .enumerate()
+            .filter_map(|(index, film)| Some((film.listed.film.tmdb?, index)))
+            .collect();
+        browser.catalog = films;
+        if browser.searching() {
+            self.criterion_search_changed();
+        }
+    }
+
+    /// The Channel's directors and actors from the catalog worker.
+    pub fn accept_criterion_people(&mut self, people: Vec<Person>) {
+        self.criterion.people = people;
         if self.criterion.searching() {
             self.criterion_search_changed();
         }
