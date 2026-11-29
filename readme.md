@@ -317,12 +317,22 @@ shows every Home Assistant camera in a full-screen grid. See [Home Assistant](ho
 ### Criterion Channel
 
 The Criterion Channel has no LG app. Luma's **Criterion Channel** tile shows films on the
-Channel in a full-screen grid, in the Channel's own rows: the categories on its home page
-(Popular Movies, films leaving this month, Neonoir, Fresh from Theaters and the like) and a row
-for each collection it features there, such as a director's or a star's films. They are read
-from the Channel's public pages twice a day, without signing in. If those pages cannot be read
-and a TMDB token is stored, the rows are TMDB's instead: Popular, Top Rated, Recently Released
-and a row per genre. The
+Channel as the Channel itself lays them out, read from its public pages twice a day without
+signing in:
+
+- The feature across the top, with what the Channel says about it.
+- Its rows in their own shapes: stills (Popular Movies, films leaving this month, Neonoir),
+  posters (Fresh from Theaters), Criterion Collection edition covers, and square Browse tiles
+  (Newly Added, Leaving Soon, Shorts).
+- Collections, categories and browse pages as cards, with how many films they hold. OK opens
+  one as a page of its own rows under its name and description; Back returns to its card. A row
+  drawn from a larger category ends with **See more**, which opens all of it.
+- A row for every collection the Channel currently features, such as a director's or a star's
+  films.
+
+Series, extras and trailers are not listed. If the Channel's pages cannot be read and a TMDB
+token is stored, the rows are TMDB's instead: Popular, Top Rated, Recently Released and a row
+per genre. The
 focus moves down into the rows on screen, and the rows glide only when it would leave the
 screen. OK opens the film's page: its still across the screen, director, year, running time,
 genres, synopsis and cast (from the film's Channel page, or TMDB for films it listed), and
