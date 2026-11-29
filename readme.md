@@ -324,12 +324,17 @@ genres, synopsis and cast (from the film's Channel page, or TMDB for films it li
 **Play**.
 
 **Search**, in the header (Up from the first row), finds films anywhere on the Channel, not only
-in the rows. Results follow each letter typed, four to a row: titles that start with what you
-typed first, then the most popular. Accents, punctuation and spacing don't matter, and a film's
-original title counts too ("parapluies" finds _The Umbrellas of Cherbourg_). Back returns from
-the results to the field, and again to the rows as you left them. Search reads the Channel's
-whole catalog from TMDB (about 3,200 films) at most once a day, so typing costs no metered
-calls; without a TMDB token it covers only the films in the rows. Play opens the film in a small player app that Luma installs the first time it is
+in the rows, by title, director or actor. Results follow each letter typed, a row for each kind:
+films whose title matches (titles that start with what you typed first, then the most popular),
+then a row for each director and actor whose name matches ("Directed by Akira Kurosawa", "With
+Toshirō Mifune"), those with the most films on the Channel first. Accents, punctuation and
+spacing don't matter ("toshiro" finds Toshirō Mifune), and a film's original title counts too
+("parapluies" finds _The Umbrellas of Cherbourg_). Back returns from the results to the field,
+and again to the rows as you left them. Search reads the Channel's whole catalog from TMDB
+(about 3,000 films) at most once a day, so typing costs no metered calls; without a TMDB token
+it covers only the titles of the films in the rows. Directors and actors come from each film's
+TMDB credits, read once per film in the background (a few minutes the first time the screen is
+opened; the films found so far are searchable meanwhile). Play opens the film in a small player app that Luma installs the first time it is
 needed: the Channel's web player, full screen, with the remote's play, pause and skip keys. Back
 returns to the film's page, and again to the grid. While the film loads, a black screen with the Channel's mark hides its web pages; it
 lifts when the film plays, or after 20 seconds, or when the Channel needs you to sign in by hand.
