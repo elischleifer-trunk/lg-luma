@@ -3,18 +3,22 @@
 //! web app that loads the Channel's web player full screen and signs in with the account Home
 //! Assistant holds (see `criterion_account`).
 //!
-//! The Channel has no public API, so the rows come from Luma's search partners when their keys
-//! are stored (Settings → Search, or Home Assistant):
-//! - TMDB, whose quota is generous, lists films on the Channel by its watch-provider data:
-//!   Popular, Top Rated, Recently Released and a row per genre, refreshed twice a day.
-//! - Movie of the Night, whose quota is small, is asked only when a film is chosen, for the
-//!   film's page on the Channel. Links are kept for a month. Without one, the player opens the
-//!   Channel's search for the title.
+//! The Channel has no public API. A worker reads the rows from its public home page, which needs
+//! no sign-in: the Channel's own categories ("Neonoir", "Fresh from Theaters", "Leaving
+//! November 30"), then a row for each collection it features there ("Starring Gene Tierney"),
+//! read from the collection's page. They are refreshed twice a day. The pages' class names are
+//! generated and change between deployments; parsing relies only on stable parts: each row's
+//! `<h2>` heading, the `/films/<id>/<slug>` and `/collections/<id>/<slug>` card links and the
+//! card titles' element IDs. Artwork comes from the Channel's video host by film ID.
 //!
-//! Without a TMDB key, a worker reads the rows from the Channel's public home page instead. Its
-//! class names are generated and change between deployments; parsing relies only on stable
-//! parts: each row's `<h2>` heading, the `/films/<id>/<slug>` card links and the card titles'
-//! element IDs. That page's artwork comes from the Channel's video host by film ID.
+//! Luma's search partners fill in when their keys are stored (Settings → Search, or Home
+//! Assistant):
+//! - TMDB lists the Channel's whole catalog by its watch-provider data, for search. When the
+//!   Channel's pages cannot be read, it also gives the rows: Popular, Top Rated, Recently
+//!   Released and a row per genre.
+//! - Movie of the Night, whose quota is small, is asked only when a film TMDB listed is chosen,
+//!   for the film's page on the Channel. Links are kept for a month. Without one, the player
+//!   opens the Channel's search for the title.
 //!
 //! OK on a film opens its detail page. Its details come from the film's Channel page
 //! (schema.org data and the synopsis) when that is known, else from TMDB; Play opens the player.
@@ -66,6 +70,8 @@ pub const HERO_SIZE: (u32, u32) = (1280, 720);
 const DETAILS_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 const SYNOPSIS_LIMIT: usize = 1200;
 const ROW_LIMIT: usize = 40;
+/// Featured collections read for rows of their own: a page of about 70 KB each.
+const COLLECTION_LIMIT: usize = 12;
 const FILM_LIMIT: usize = 100;
 const CATALOG_KEY: &str = "criterion:catalog";
 /// The whole catalog is 160-odd TMDB pages, so it is fetched at most once a day.
@@ -160,35 +166,7 @@ pub fn parse(html: &str) -> Vec<Row> {
         let Some(title) = heading(section) else {
             continue;
         };
-        let mut films: Vec<Film> = Vec::new();
-        let mut rest = section;
-        while let Some(start) = rest.find(r#"href="/films/"#) {
-            rest = &rest[start + r#"href="/films/"#.len()..];
-            let Some(end) = rest.find('"') else { break };
-            let (id, slug) = rest[..end].split_once('/').unwrap_or(("", ""));
-            if !valid_id(id) || !valid_slug(slug) || films.iter().any(|film| film.id == id) {
-                continue;
-            }
-            // The card's own markup runs to the next list item.
-            let card = &rest[..rest.find("<li").unwrap_or(rest.len())];
-            let Some(title) = card_title(section, id) else {
-                continue;
-            };
-            films.push(Film {
-                id: id.into(),
-                title,
-                year: meta(card, "metaLeft"),
-                length: meta(card, "metaRight"),
-                link: Some(format!("{ORIGIN}/films/{id}/{slug}")),
-                tmdb: None,
-                image: format!(
-                    "{JW_IMAGES}/{id}/images/regalia_16x9.webp?fallback=default_16x9&width=480"
-                ),
-            });
-            if films.len() == FILM_LIMIT {
-                break;
-            }
-        }
+        let films = films(section);
         if films.len() >= 2 {
             rows.push(Row { title, films });
             if rows.len() == ROW_LIMIT {
@@ -197,6 +175,114 @@ pub fn parse(html: &str) -> Vec<Row> {
         }
     }
     rows
+}
+
+/// The film cards in a piece of a Channel page, each once, in page order.
+fn films(html: &str) -> Vec<Film> {
+    let mut films: Vec<Film> = Vec::new();
+    let mut rest = html;
+    while let Some(start) = rest.find(r#"href="/films/"#) {
+        rest = &rest[start + r#"href="/films/"#.len()..];
+        let Some(end) = rest.find('"') else { break };
+        let (id, slug) = rest[..end].split_once('/').unwrap_or(("", ""));
+        if !valid_id(id) || !valid_slug(slug) || films.iter().any(|film| film.id == id) {
+            continue;
+        }
+        // The card's own markup runs to the next list item.
+        let card = &rest[..rest.find("<li").unwrap_or(rest.len())];
+        let Some(title) = card_title(html, id) else {
+            continue;
+        };
+        films.push(Film {
+            id: id.into(),
+            title,
+            year: meta(card, "metaLeft"),
+            length: meta(card, "metaRight"),
+            link: Some(format!("{ORIGIN}/films/{id}/{slug}")),
+            tmdb: None,
+            image: format!(
+                "{JW_IMAGES}/{id}/images/regalia_16x9.webp?fallback=default_16x9&width=480"
+            ),
+        });
+        if films.len() == FILM_LIMIT {
+            break;
+        }
+    }
+    films
+}
+
+/// One of the Channel's collections: a director's films, a star's, a theme.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Collection {
+    pub title: String,
+    /// Its page, which lists its films.
+    pub link: String,
+}
+
+/// The collections the Channel features on its home page: the cards of the first headed
+/// section that holds collections rather than films, in page order. The heading itself
+/// ("Featured Collections") is not relied on.
+pub fn parse_collections(html: &str) -> Vec<Collection> {
+    for section in html.split("<section").skip(1) {
+        if heading(section).is_none() || films(section).len() >= 2 {
+            continue;
+        }
+        let mut collections: Vec<Collection> = Vec::new();
+        let mut rest = section;
+        while let Some(start) = rest.find(r#"href="/collections/"#) {
+            rest = &rest[start + r#"href="/collections/"#.len()..];
+            let Some(end) = rest.find('"') else { break };
+            let (id, slug) = rest[..end].split_once('/').unwrap_or(("", ""));
+            let link = format!("{ORIGIN}/collections/{id}/{slug}");
+            if !valid_id(id) || !valid_slug(slug) || collections.iter().any(|c| c.link == link) {
+                continue;
+            }
+            if let Some(title) = card_title(section, id) {
+                collections.push(Collection { title, link });
+            }
+        }
+        if collections.len() >= 2 {
+            return collections;
+        }
+    }
+    Vec::new()
+}
+
+/// The Channel's own rows: its home page's, then a row for each collection it features there
+/// that is not already one of them. `get` fetches a page of the Channel. A collection whose
+/// page fails or lists fewer than two films is left out.
+pub fn channel_rows(get: &dyn Fn(&str) -> Result<String, String>) -> Result<Vec<Row>, String> {
+    let home = get(&format!("{ORIGIN}/"))?;
+    let mut rows = parse(&home);
+    if rows.is_empty() {
+        return Err("The Criterion Channel page had no films".to_owned());
+    }
+    let mut fetched = 0;
+    for collection in parse_collections(&home) {
+        if fetched == COLLECTION_LIMIT || rows.len() >= ROW_LIMIT {
+            break;
+        }
+        let title = collection.title.to_lowercase();
+        if rows.iter().any(|row| row.title.to_lowercase() == title) {
+            continue;
+        }
+        fetched += 1;
+        match get(&collection.link) {
+            Ok(page) => {
+                let films = films(&page);
+                if films.len() >= 2 {
+                    rows.push(Row {
+                        title: collection.title,
+                        films,
+                    });
+                }
+            }
+            Err(error) => {
+                crate::telemetry::log_warn!("criterion", "{}: {error}", collection.title);
+            }
+        }
+    }
+    Ok(rows)
 }
 
 fn heading(section: &str) -> Option<String> {
@@ -887,23 +973,21 @@ impl Network {
 }
 
 impl Source for Network {
+    /// The Channel's own rows; when its pages cannot be read, TMDB's with a token.
     fn rows(&self) -> Result<Vec<Row>, String> {
-        if let Some(http) = self.keys().tmdb_http() {
-            let get = |path: &str, query: &[(&'static str, String)]| {
-                http.get::<Value>(path, &Query(query.to_vec()))
-                    .map_err(|e| format!("TMDB: {e}"))
-            };
-            match tmdb_rows(&get) {
-                Ok(rows) => return Ok(rows),
-                Err(error) => crate::telemetry::log_warn!("criterion", "{error}"),
-            }
-        }
-        let rows = parse(&fetch(&self.agent, &format!("{ORIGIN}/"))?);
-        if rows.is_empty() {
-            Err("The Criterion Channel page had no films".to_owned())
-        } else {
-            Ok(rows)
-        }
+        let error = match channel_rows(&|url| fetch(&self.agent, url)) {
+            Ok(rows) => return Ok(rows),
+            Err(error) => error,
+        };
+        let Some(http) = self.keys().tmdb_http() else {
+            return Err(error);
+        };
+        crate::telemetry::log_warn!("criterion", "{error}; listing films from TMDB");
+        let get = |path: &str, query: &[(&'static str, String)]| {
+            http.get::<Value>(path, &Query(query.to_vec()))
+                .map_err(|e| format!("TMDB: {e}"))
+        };
+        tmdb_rows(&get)
     }
 
     fn catalog(&self) -> Result<Catalog, String> {

@@ -85,6 +85,76 @@ fn the_home_page_gives_its_film_rows_in_order() {
     }
 }
 
+fn collection_page(films: &[(&str, &str)]) -> String {
+    let cards: String = films
+        .iter()
+        .map(|(id, title)| {
+            format!(
+                r#"<li><a href="/films/{id}/a-film"></a><h3 id="playlist-card-title-{id}">{title}</h3></li>"#
+            )
+        })
+        .collect();
+    format!("<h1>Collection</h1><section><ul>{cards}</ul></section>")
+}
+
+#[test]
+fn featured_collections_follow_the_home_pages_rows() {
+    let featured = parse_collections(PAGE);
+    assert_eq!(
+        featured[0],
+        Collection {
+            title: "Starring Gene Tierney".into(),
+            link: "https://www.criterionchannel.com/collections/lWUAMRZo/starring-gene-tierney"
+                .into(),
+        }
+    );
+    assert!(featured.len() > COLLECTION_LIMIT);
+    let asked = std::sync::Mutex::new(Vec::new());
+    let get = |url: &str| {
+        asked.lock().unwrap().push(url.to_owned());
+        match url {
+            "https://www.criterionchannel.com/" => Ok(PAGE.to_owned()),
+            url if url == featured[1].link => Err("HTTP 503".into()),
+            url if url == featured[2].link => Ok(collection_page(&[("only1234", "Alone")])),
+            _ => Ok(collection_page(&[
+                ("abcd1234", "First"),
+                ("efgh5678", "Second"),
+            ])),
+        }
+    };
+    let rows = channel_rows(&get).unwrap();
+    let titles: Vec<_> = rows.iter().map(|row| row.title.as_str()).collect();
+    // The page's own rows first; a collection that fails or holds one film gives no row.
+    assert_eq!(
+        titles[..4],
+        [
+            "Popular Movies",
+            "Leaving November 30",
+            "Starring Gene Tierney",
+            featured[3].title.as_str()
+        ]
+    );
+    assert_eq!(rows.len(), 2 + COLLECTION_LIMIT - 2);
+    assert_eq!(asked.lock().unwrap().len(), 1 + COLLECTION_LIMIT);
+    assert_eq!(rows[2].films[1].title, "Second");
+
+    // A collection the home page already shows as a row is not read again.
+    let home = format!(
+        r#"{PAGE}<section><h2>starring gene tierney</h2>{}</section>"#,
+        collection_page(&[("ijkl9012", "Laura"), ("mnop3456", "Whirlpool")])
+            .replace("<section>", "")
+            .replace("</section>", "")
+    );
+    let get = |url: &str| match url {
+        "https://www.criterionchannel.com/" => Ok(home.clone()),
+        url if url == featured[0].link => panic!("read a collection that is already a row"),
+        _ => Err("offline".into()),
+    };
+    assert_eq!(channel_rows(&get).unwrap().len(), 3);
+    assert!(channel_rows(&|_| Ok("<html>Service unavailable</html>".into())).is_err());
+    assert!(channel_rows(&|_| Err("offline".into())).is_err());
+}
+
 #[test]
 fn card_markup_is_read_defensively() {
     let html = r#"<section><h2 class="a_title">Noir &amp; Neo&#x2d;Noir</h2>

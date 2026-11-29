@@ -317,7 +317,12 @@ shows every Home Assistant camera in a full-screen grid. See [Home Assistant](ho
 ### Criterion Channel
 
 The Criterion Channel has no LG app. Luma's **Criterion Channel** tile shows films on the
-Channel in a full-screen grid: Popular, Top Rated, Recently Released and a row per genre. The
+Channel in a full-screen grid, in the Channel's own rows: the categories on its home page
+(Popular Movies, films leaving this month, Neonoir, Fresh from Theaters and the like) and a row
+for each collection it features there, such as a director's or a star's films. They are read
+from the Channel's public pages twice a day, without signing in. If those pages cannot be read
+and a TMDB token is stored, the rows are TMDB's instead: Popular, Top Rated, Recently Released
+and a row per genre. The
 focus moves down into the rows on screen, and the rows glide only when it would leave the
 screen. OK opens the film's page: its still across the screen, director, year, running time,
 genres, synopsis and cast (from the film's Channel page, or TMDB for films it listed), and
