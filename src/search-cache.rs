@@ -112,6 +112,20 @@ impl DiskCache {
         (entry.key == key && age <= max_age.as_secs()).then_some(entry.value)
     }
 
+    /// Like [`Self::get`], with how long ago the value was stored.
+    pub fn get_aged<T: DeserializeOwned>(
+        &self,
+        key: &str,
+        max_age: Duration,
+        now: SystemTime,
+    ) -> Option<(T, Duration)> {
+        let bytes = fs::read(self.file(key)).ok()?;
+        let entry: Entry<T> = serde_json::from_slice(&bytes).ok()?;
+        let age = unix(now).saturating_sub(entry.stored);
+        (entry.key == key && age <= max_age.as_secs())
+            .then(|| (entry.value, Duration::from_secs(age)))
+    }
+
     /// Stores a value; failures only cost a future API call, so they are logged and ignored.
     pub fn put<T: Serialize>(&self, key: &str, value: &T, now: SystemTime) {
         let result = (|| {
