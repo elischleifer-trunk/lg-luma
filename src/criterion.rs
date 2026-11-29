@@ -70,8 +70,9 @@ pub const HERO_SIZE: (u32, u32) = (1280, 720);
 const DETAILS_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 const SYNOPSIS_LIMIT: usize = 1200;
 const ROW_LIMIT: usize = 40;
-/// Featured collections read for rows of their own: a page of about 70 KB each.
-const COLLECTION_LIMIT: usize = 12;
+/// Every collection the Channel features gets a row of its own, about 20 of them, each read
+/// from a page of about 70 KB. This only bounds a page that lists far more than that.
+const COLLECTION_LIMIT: usize = 40;
 const FILM_LIMIT: usize = 100;
 const CATALOG_KEY: &str = "criterion:catalog";
 /// The whole catalog is 160-odd TMDB pages, so it is fetched at most once a day.
@@ -248,8 +249,8 @@ pub fn parse_collections(html: &str) -> Vec<Collection> {
     Vec::new()
 }
 
-/// The Channel's own rows: its home page's, then a row for each collection it features there
-/// that is not already one of them. `get` fetches a page of the Channel. A collection whose
+/// The Channel's own rows: its home page's, then a row for every collection it features there
+/// that is not already one of them, so the rows follow the Channel as its features change. `get` fetches a page of the Channel. A collection whose
 /// page fails or lists fewer than two films is left out.
 pub fn channel_rows(get: &dyn Fn(&str) -> Result<String, String>) -> Result<Vec<Row>, String> {
     let home = get(&format!("{ORIGIN}/"))?;
@@ -259,7 +260,7 @@ pub fn channel_rows(get: &dyn Fn(&str) -> Result<String, String>) -> Result<Vec<
     }
     let mut fetched = 0;
     for collection in parse_collections(&home) {
-        if fetched == COLLECTION_LIMIT || rows.len() >= ROW_LIMIT {
+        if fetched == COLLECTION_LIMIT {
             break;
         }
         let title = collection.title.to_lowercase();

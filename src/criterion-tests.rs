@@ -108,7 +108,7 @@ fn featured_collections_follow_the_home_pages_rows() {
                 .into(),
         }
     );
-    assert!(featured.len() > COLLECTION_LIMIT);
+    assert!(featured.len() > 12 && featured.len() < COLLECTION_LIMIT);
     let asked = std::sync::Mutex::new(Vec::new());
     let get = |url: &str| {
         asked.lock().unwrap().push(url.to_owned());
@@ -134,8 +134,9 @@ fn featured_collections_follow_the_home_pages_rows() {
             featured[3].title.as_str()
         ]
     );
-    assert_eq!(rows.len(), 2 + COLLECTION_LIMIT - 2);
-    assert_eq!(asked.lock().unwrap().len(), 1 + COLLECTION_LIMIT);
+    // Every featured collection is read.
+    assert_eq!(rows.len(), 2 + featured.len() - 2);
+    assert_eq!(asked.lock().unwrap().len(), 1 + featured.len());
     assert_eq!(rows[2].films[1].title, "Second");
 
     // A collection the home page already shows as a row is not read again.
