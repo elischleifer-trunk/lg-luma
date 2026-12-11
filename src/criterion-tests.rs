@@ -1086,15 +1086,27 @@ fn tmdb_catalog_reads_every_page_and_keeps_films_without_a_still() {
     assert_eq!(tmdb_catalog(&failing), Err("TMDB: offline".into()));
 }
 
-/// Every reply `load_catalog` gives, in order.
+/// Every reply `load_catalog` gives, in order, each with whether the copy is still fresh.
 fn loaded(
     cache: &DiskCache,
     fetch: &dyn Fn() -> Result<Catalog, String>,
     now: SystemTime,
 ) -> Vec<(Vec<Listed>, bool)> {
+    aged(cache, fetch, now)
+        .into_iter()
+        .map(|(films, fresh_for)| (films, fresh_for.is_some()))
+        .collect()
+}
+
+/// Every reply `load_catalog` gives, with how long each copy stays fresh.
+fn aged(
+    cache: &DiskCache,
+    fetch: &dyn Fn() -> Result<Catalog, String>,
+    now: SystemTime,
+) -> Vec<(Vec<Listed>, Option<Duration>)> {
     let mut replies = Vec::new();
-    load_catalog(cache, fetch, now, &mut |films, fresh| {
-        replies.push((films, fresh))
+    load_catalog(cache, fetch, now, &mut |films, fresh_for| {
+        replies.push((films, fresh_for))
     });
     replies
 }
@@ -1177,12 +1189,43 @@ fn a_partial_catalog_is_not_kept_and_does_not_replace_a_longer_one() {
     assert_eq!(loaded(&cache, &partial, later), [(catalog(), false)]);
 }
 
-/// The catalog as the worker sends it.
+/// The catalog as the worker sends it: a fresh copy has its whole life left.
 fn indexing(films: Vec<Listed>, fresh: bool) -> Indexing {
     Indexing {
         films: index(films),
-        fresh,
+        fresh_for: fresh.then_some(CATALOG_FRESH),
     }
+}
+
+#[test]
+fn a_catalog_reread_from_disk_keeps_its_own_age() {
+    let cache = cache("catalog-age");
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let full = || {
+        Ok(Catalog {
+            films: catalog(),
+            complete: true,
+        })
+    };
+    assert_eq!(aged(&cache, &full, now)[0].1, Some(CATALOG_FRESH));
+    // Read again most of a day later: what is left of the day, not another whole one, so
+    // carrying a credits run on does not put off the next read from TMDB.
+    let later = now + Duration::from_secs(23 * 3600);
+    assert_eq!(
+        aged(&cache, &full, later)[0].1,
+        Some(Duration::from_secs(3600))
+    );
+    // The screen counts from that, so the visit after it asks for a new catalog.
+    let mut state = opened(&[3]);
+    assert!(state.criterion_catalog_requested());
+    state.accept_criterion_catalog(Indexing {
+        films: index(catalog()),
+        fresh_for: Some(Duration::from_secs(0)),
+    });
+    state.accept_criterion_people(credited_people(Vec::new()));
+    state.back();
+    state.open_criterion();
+    assert!(state.criterion_catalog_requested());
 }
 
 #[test]
@@ -1191,10 +1234,23 @@ fn a_fresh_catalog_is_not_asked_for_again_on_the_next_visit() {
     assert!(state.criterion_catalog_requested());
     // A stale or partial copy: the next visit asks again.
     state.accept_criterion_catalog(indexing(catalog(), false));
+    state.accept_criterion_people(credited_people(Vec::new()));
     state.back();
     state.open_criterion();
     assert!(state.criterion_catalog_requested());
     state.accept_criterion_catalog(indexing(catalog(), true));
+    state.back();
+    state.open_criterion();
+    assert!(!state.criterion_catalog_requested());
+    // Credits cut short: the next visit carries the run on, though the catalog is fresh.
+    state.accept_criterion_people(Credited {
+        people: Vec::new(),
+        complete: false,
+    });
+    state.back();
+    state.open_criterion();
+    assert!(state.criterion_catalog_requested());
+    state.accept_criterion_people(credited_people(Vec::new()));
     state.back();
     state.open_criterion();
     assert!(!state.criterion_catalog_requested());
@@ -1312,6 +1368,14 @@ fn results_follow_each_keystroke_and_nothing_found_says_so() {
     state.text("x");
     assert!(state.criterion.rows.is_empty());
     assert!(state.criterion.searching());
+    // A letter that leaves the results as they are still redraws: the field and the
+    // nothing-found message show what was typed.
+    state.dirty = false;
+    state.text("x");
+    assert_eq!(state.criterion.query, "seven sxx");
+    assert!(state.criterion.rows.is_empty());
+    assert!(state.dirty, "the screen is drawn again");
+    state.delete();
     state.delete();
     assert_eq!(state.criterion.rows[0].films.len(), 1);
     // Clearing the text brings the rows back while still typing.
@@ -1399,6 +1463,14 @@ fn credits() -> HashMap<u64, Credits> {
     ])
 }
 
+/// People as the worker sends them, every film's credits known.
+fn credited_people(people: Vec<Person>) -> Credited {
+    Credited {
+        people,
+        complete: true,
+    }
+}
+
 fn ids() -> Vec<u64> {
     catalog().iter().filter_map(|film| film.film.tmdb).collect()
 }
@@ -1458,6 +1530,22 @@ fn people_are_found_by_name_with_their_films_most_popular_first() {
     assert_eq!(names, ["Jacques Demy", "Catherine Deneuve"]);
     let names: Vec<_> = found("ta", &people).into_iter().map(|p| p.1).collect();
     assert_eq!(names, ["Takashi Shimura", "Tatsuya Nakadai"]);
+    // A lowercased Turkish "İ" leaves a combining dot, which must not split the name.
+    let turkish = HashMap::from([(
+        2,
+        Credits {
+            directors: vec![person(109, "İlker Çatak")],
+            cast: Vec::new(),
+        },
+    )]);
+    let turkish = super::people(&ids(), &turkish);
+    for query in ["ilker", "ilker c", "catak"] {
+        assert_eq!(
+            found(query, &turkish).first().map(|p| p.1.as_str()),
+            Some("İlker Çatak"),
+            "{query}"
+        );
+    }
     // Text inside a name, or one letter, finds nobody.
     assert!(found("osawa", &people).is_empty());
     assert!(found("k", &people).is_empty());
@@ -1485,14 +1573,14 @@ fn people_rows_are_capped() {
     );
 }
 
-/// Every reply `load_people` gives, as how many people each holds, and the films it asked
-/// TMDB about.
+/// Every reply `load_people` gives, as how many people each holds and whether every film's
+/// credits are known, and the films it asked TMDB about.
 fn credited(
     cache: &DiskCache,
     films: &[u64],
     complete: bool,
     fetch: &(dyn Fn(u64) -> Result<Credits, String> + Sync),
-) -> (Vec<usize>, Vec<u64>) {
+) -> (Vec<(usize, bool)>, Vec<u64>) {
     let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
     let asked = std::sync::Mutex::new(Vec::new());
     let mut replies = Vec::new();
@@ -1507,7 +1595,7 @@ fn credited(
             }))
         },
         now,
-        &mut |people| replies.push(people.len()),
+        &mut |people, complete| replies.push((people.len(), complete)),
     );
     let mut asked = asked.into_inner().unwrap();
     asked.sort();
@@ -1521,7 +1609,7 @@ fn credits_are_read_once_a_film_and_kept() {
     let fetch = |film: u64| Ok(all.get(&film).cloned().unwrap_or_default());
     // The first visit asks about every film, those nobody is known for included.
     let (replies, asked) = credited(&cache, &ids(), true, &fetch);
-    assert_eq!(replies, [people(&ids(), &all).len()]);
+    assert_eq!(replies, [(people(&ids(), &all).len(), true)]);
     assert_eq!(asked, ids());
     // After that they come from disk.
     let (replies, asked) = credited(&cache, &ids(), true, &fetch);
@@ -1551,25 +1639,49 @@ fn credits_that_fail_are_tried_again_and_tmdb_away_ends_the_run() {
         3 => Err("HTTP 500".to_owned()),
         film => Ok(all.get(&film).cloned().unwrap_or_default()),
     };
+    // The run is not complete while a film is missing, so the next visit carries it on.
     let (replies, _) = credited(&cache, &ids(), true, &flaky);
     assert_eq!(replies.len(), 1);
+    assert!(!replies[0].1);
     let (_, asked) = credited(&cache, &ids(), true, &flaky);
     assert_eq!(asked, [3]);
     // TMDB away: not every film is asked about, and nobody is offered.
     let cache = self::cache("people-away");
     let films: Vec<u64> = (0..500).collect();
     let (replies, asked) = credited(&cache, &films, true, &|_| Err("offline".to_owned()));
-    assert!(replies.is_empty());
+    assert_eq!(replies, [(0, false)], "nobody, and the run is unfinished");
     assert!(asked.len() < CREDIT_FAILURES + CREDIT_WORKERS + 1);
+    // No TMDB token: no credits to wait for, so visits do not ask again.
+    let (replies, asked) = credited_without(&cache, &films);
+    assert_eq!(replies, [(0, true)]);
+    assert!(asked.is_empty());
     // No films (no catalog): nothing is asked.
     let (replies, asked) = credited(&cache, &[], false, &|_| Err("offline".to_owned()));
     assert!(replies.is_empty() && asked.is_empty());
 }
 
+/// `load_people` when credits cannot be read at all (no TMDB token).
+fn credited_without(cache: &DiskCache, films: &[u64]) -> (Vec<(usize, bool)>, Vec<u64>) {
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let mut replies = Vec::new();
+    load_people(
+        cache,
+        films,
+        false,
+        &|| Err("No TMDB token".to_owned()),
+        now,
+        &mut |people, complete| replies.push((people.len(), complete)),
+    );
+    (replies, Vec::new())
+}
+
 #[test]
 fn a_director_or_actor_typed_gives_rows_of_their_films() {
     let mut state = searching(&[3]);
-    state.accept_criterion_people(people(&ids(), &credits()));
+    // The field names what it searches, so the first people known redraw it.
+    state.dirty = false;
+    state.accept_criterion_people(credited_people(people(&ids(), &credits())));
+    assert!(state.dirty, "the search field follows the people known");
     state.text("kurosawa");
     let headings: Vec<_> = state.criterion.rows.iter().map(|r| &r.title).collect();
     assert_eq!(headings, ["Directed by Akira Kurosawa"]);
@@ -1611,7 +1723,7 @@ fn titles_and_people_share_the_results() {
     let mut films = catalog();
     films.push(listed(9, "Kurosawa's Way", "", 2.));
     state.accept_criterion_catalog(indexing(films, true));
-    state.accept_criterion_people(people(&ids(), &credits()));
+    state.accept_criterion_people(credited_people(people(&ids(), &credits())));
     state.text("kurosawa");
     let headings: Vec<_> = state.criterion.rows.iter().map(|r| &r.title).collect();
     assert_eq!(
@@ -1624,15 +1736,52 @@ fn titles_and_people_share_the_results() {
 }
 
 #[test]
-fn credits_arriving_during_a_search_add_rows_without_moving_the_focus() {
+fn credits_arriving_during_a_search_keep_the_focused_film() {
     let mut state = searching(&[3]);
     state.text("seven");
     state.submit_text_input();
     state.direction(Direction::Right, &[]);
     assert_eq!(state.focus, Target::Film(0, 1));
     // Credits that change nothing on screen leave it be.
-    state.accept_criterion_people(people(&ids(), &credits()));
+    state.accept_criterion_people(credited_people(people(&ids(), &credits())));
     assert_eq!(state.focus, Target::Film(0, 1));
+    // Credits that move a focused film: it stays focused, wherever it moved to.
+    state.back();
+    state.activate();
+    let mut films = catalog();
+    films.push(listed(9, "Kurosawa's Way", "", 2.));
+    state.accept_criterion_catalog(indexing(films, true));
+    state.set_editing_text("kurosawa");
+    assert_eq!(
+        titles(&state.criterion.rows[1].films),
+        ["Seven Samurai", "Ran"]
+    );
+    state.submit_text_input();
+    state.direction(Direction::Down, &[]);
+    state.direction(Direction::Right, &[]);
+    assert_eq!(state.focus, Target::Film(1, 1));
+    assert_eq!(state.criterion.film(1, 1).unwrap().title, "Ran");
+    // *Seven Samurai*'s credits are no longer known: *Ran* moves up the row, with it.
+    let mut fewer = credits();
+    fewer.remove(&2);
+    state.accept_criterion_people(credited_people(people(&ids(), &fewer)));
+    assert_eq!(titles(&state.criterion.rows[1].films), ["Ran"]);
+    assert_eq!(state.focus, Target::Film(1, 0));
+    // An open film page follows it too, so Back returns to the film itself.
+    state.activate();
+    assert_eq!(state.criterion.detail.as_ref().unwrap().film.title, "Ran");
+    state.accept_criterion_people(credited_people(people(&ids(), &credits())));
+    assert_eq!(titles(&state.criterion.rows[1].films).len(), 2);
+    state.back();
+    assert_eq!(state.focus, Target::Film(1, 1));
+    assert_eq!(state.criterion.film(1, 1).unwrap().title, "Ran");
+    // The focused film goes from the results altogether: the first result takes the focus,
+    // not whatever film now sits at its index.
+    state.accept_criterion_people(credited_people(super::people(&[], &credits())));
+    let headings: Vec<_> = state.criterion.rows.iter().map(|r| &r.title).collect();
+    assert_eq!(headings, ["Films matching “kurosawa”"]);
+    assert_eq!(state.focus, Target::Film(0, 0));
+    assert_eq!(state.criterion.film(0, 0).unwrap().title, "Kurosawa's Way");
     // The films a person made are no longer listed: no empty row.
     state.back();
     state.activate();
