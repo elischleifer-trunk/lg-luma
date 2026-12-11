@@ -329,14 +329,18 @@ signing in:
   drawn from a larger category ends with **See more**, which opens all of it.
 - A row for every collection the Channel currently features, such as a director's or a star's
   films.
+- Series among the films, such as _The Prisoner_, _Shoah_ and _Neon Genesis Evangelion_. OK
+  opens the series' page, which lists its episodes as the Channel titles them ("S1 E1 ·
+  Arrival") with how long each runs. OK on one plays it; **Play** starts the first.
 
-Series, extras and trailers are not listed. If the Channel's pages cannot be read and a TMDB
+Extras and trailers are not listed. If the Channel's pages cannot be read and a TMDB
 token is stored, the rows are TMDB's instead: Popular, Top Rated, Recently Released and a row
 per genre. The
 focus moves down into the rows on screen, and the rows glide only when it would leave the
 screen. OK opens the film's page: its still across the screen, director, year, running time,
 genres, synopsis and cast (from the film's Channel page, or TMDB for films it listed), and
-**Play**.
+**Play**. A series' page says how many episodes it holds instead of a running time, and lists
+them under **Play**.
 
 **Search**, in the header (Up from the first row), finds films anywhere on the Channel, not only
 in the rows, by title, director or actor. Results follow each letter typed, a row for each kind:
@@ -344,7 +348,9 @@ films whose title matches (titles that start with what you typed first, then the
 then a row for each director and actor whose name matches ("Directed by Akira Kurosawa", "With
 Toshirō Mifune"), those with the most films on the Channel first. Accents, punctuation and
 spacing don't matter ("toshiro" finds Toshirō Mifune), and a film's original title counts too
-("parapluies" finds _The Umbrellas of Cherbourg_). Back returns from the results to the field,
+("parapluies" finds _The Umbrellas of Cherbourg_). A title named in full comes before longer
+ones that begin with it. TMDB's catalog lists films only, so the series search finds are the
+ones on the Channel's own rows. Back returns from the results to the field,
 and again to the rows as you left them. Search reads the Channel's whole catalog from TMDB
 (about 3,000 films) at most once a day, so typing costs no metered calls; without a TMDB token
 it covers only the titles of the films in the rows. Directors and actors come from each film's

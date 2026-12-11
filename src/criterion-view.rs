@@ -1,9 +1,9 @@
 //! The Criterion Channel screen: the Channel's rows in their own shapes (a hero across the top,
 //! 16:9 stills, posters, edition covers, square tiles), gliding to keep the focused card on
-//! screen; a collection's or category's page of rows; and a film's detail page with Play. State
-//! and navigation live in [`crate::criterion`].
+//! screen; a collection's or category's page of rows; and a film's detail page with Play, which
+//! for a series also lists its episodes. State and navigation live in [`crate::criterion`].
 use super::*;
-use crate::criterion::{Detail, Film, GAP, Kind, Row, Shape};
+use crate::criterion::{Detail, EPISODES_VISIBLE, Film, GAP, Kind, Row, Shape};
 
 const BACKDROP: u32 = 0x0d1013;
 /// The Channel's gold, for how many films a collection holds.
@@ -461,6 +461,11 @@ fn hero(
 
 /// The text column's width, over the backdrop's darkened left side.
 const DETAIL_W: f32 = 860.;
+/// A series' episode cards, and where their row sits: under the text, across the screen. The
+/// text above it is raised by as much, so its heading clears the cast.
+const EPISODE: (f32, f32) = (300., 169.);
+const EPISODES_TOP: f32 = 806.;
+const EPISODES_ROOM: f32 = 80.;
 
 /// A film's page, after the Channel's own (director above the title, year and running time,
 /// the synopsis, then who stars) laid out like HBO Max's and Netflix's title pages on TV: the
@@ -507,12 +512,19 @@ fn detail_page(out: &mut Scene, state: &State, assets: &Assets, detail: &Detail)
     ));
 
     let details = detail.details.as_ref();
+    let episodes = detail.episodes();
     let x = LEFT;
     let title_style = text(76., 650, -0.025).leading(1.05);
     let title_lines = assets.lines(&film.title, title_style, DETAIL_W).min(2);
     let title_h = title_lines as f32 * title_style.size * title_style.line_height;
-    // The block ends near the bottom; the title sits higher when it takes two lines.
-    let mut y = 330. - (title_h - 80.).max(0.);
+    // The block ends near the bottom; the title sits higher when it takes two lines, and
+    // higher again over a series' episodes, which take the room below.
+    let raised = if episodes.is_empty() {
+        0.
+    } else {
+        EPISODES_ROOM
+    };
+    let mut y = 330. - (title_h - 80.).max(0.) - raised;
 
     // Director, small and spaced, above the title as on the Channel.
     if let Some(director) = details.filter(|d| !d.directors.is_empty()) {
@@ -610,11 +622,16 @@ fn detail_page(out: &mut Scene, state: &State, assets: &Assets, detail: &Detail)
     out.control(Target::CriterionPlay, play, false);
     y += play.h + 44.;
 
-    // The synopsis, then who stars in it.
+    // The synopsis, then who stars in it. A series' is cut shorter: its episodes take the
+    // room below.
     let body = text(24., 450, 0.).leading(1.42);
     match details {
         Some(details) if !details.synopsis.is_empty() => {
-            let lines = if details.cast.is_empty() { 6 } else { 5 };
+            let lines = match (episodes.is_empty(), details.cast.is_empty()) {
+                (false, _) => 3,
+                (true, true) => 6,
+                (true, false) => 5,
+            };
             let synopsis = clamp_lines(assets, &details.synopsis, body, DETAIL_W, lines);
             let shown = assets.lines(&synopsis, body, DETAIL_W).min(lines);
             let h = shown as f32 * body.size * body.line_height;
@@ -664,11 +681,67 @@ fn detail_page(out: &mut Scene, state: &State, assets: &Assets, detail: &Detail)
             false,
         );
     }
+    if !episodes.is_empty() {
+        episode_row(out, state, assets, detail, episodes);
+    }
     if detail.shown < 1. {
         // Ease out: quick at first, settling gently.
         let t = 1. - (1. - detail.shown).powi(3);
         out.fade(from, t, 1.);
     }
+}
+
+/// A series' episodes under its details, as the Channel lists them ("S1 E1 · Arrival", then
+/// how long it runs), gliding to keep the focused one on screen. OK on one plays it.
+fn episode_row(
+    out: &mut Scene,
+    state: &State,
+    assets: &Assets,
+    detail: &Detail,
+    episodes: &[Film],
+) {
+    let (w, h) = EPISODE;
+    out.text(
+        state.preferences.language.t("criterionEpisodes"),
+        Rect::new(LEFT, EPISODES_TOP - 46., 1920. - 2. * LEFT, 34.),
+        text(24., 600, -0.01),
+        c(0xffffff, 0.9),
+        false,
+    );
+    // Focus rings reach past the cards; the clip keeps the text above them untouched.
+    let clip = Rect::new(0., EPISODES_TOP - 12., 1920., 1080. - EPISODES_TOP + 12.);
+    out.draw.push(Draw::Clip(Some(clip)));
+    let scroll = detail.scroll_episode;
+    let first = scroll.floor().max(0.) as usize;
+    // One card past the last full one shows the row goes on.
+    let shown = first.saturating_sub(1)..(first + EPISODES_VISIBLE + 2).min(episodes.len());
+    for index in shown {
+        let rect = Rect::new(
+            LEFT + (index as f32 - scroll) * (w + GAP),
+            EPISODES_TOP,
+            w,
+            h,
+        );
+        if rect.x + rect.w < 0. || rect.x > 1920. {
+            continue;
+        }
+        let focused = state.focus == Target::CriterionEpisode(index);
+        tile(
+            out,
+            state,
+            assets,
+            Shape::Wide,
+            &episodes[index],
+            rect,
+            focused,
+        );
+        out.control(
+            Target::CriterionEpisode(index),
+            Rect::new(rect.x, rect.y, rect.w, rect.h + Shape::Wide.caption()),
+            false,
+        );
+    }
+    out.draw.push(Draw::Clip(None));
 }
 
 /// A horizontal fade in the backdrop colour from `alpha_from` at `x0` to `alpha_to` at `x1`,

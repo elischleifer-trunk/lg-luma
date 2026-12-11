@@ -681,9 +681,10 @@ fn launch_title(
                 }
             }
             // Luma gives the player its kept sign-in as it opens it (see `criterion_session`).
+            // A film's page, or a series' with the episode to start on it.
             let film = launch.params["target"]
                 .as_str()
-                .filter(|target| target.contains("/films/"))
+                .filter(|target| target.contains("/films/") || target.contains("/series/"))
                 .map(str::to_owned);
             crate::criterion_session::launch_player(film, || launch_with_params(id, &launch.params))
         }

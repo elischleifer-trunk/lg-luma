@@ -4,6 +4,8 @@ use crate::state::Page;
 
 const PAGE: &str = include_str!("../tests/fixtures/criterion/home.html");
 const FILM_PAGE: &str = include_str!("../tests/fixtures/criterion/film.html");
+const SERIES_PAGE: &str = include_str!("../tests/fixtures/criterion/series.html");
+const SERIES_LINK: &str = "https://www.criterionchannel.com/series/u6s4Vv2S/the-prisoner";
 
 fn film(id: &str, title: &str) -> Film {
     Film {
@@ -19,6 +21,27 @@ fn film(id: &str, title: &str) -> Film {
         image: format!("https://img.jwplayer.com/v1/media/{id}/images/regalia_16x9.webp"),
         kind: Kind::Film,
     }
+}
+
+/// A series card, as the Channel's rows carry them.
+fn prisoner() -> Film {
+    Film {
+        id: "u6s4Vv2S".into(),
+        title: "The Prisoner".into(),
+        year: "1967".into(),
+        length: String::new(),
+        link: Some(SERIES_LINK.into()),
+        tmdb: None,
+        image: "https://img.jwplayer.com/v1/media/u6s4Vv2S/images/regalia_16x9.webp".into(),
+        kind: Kind::Series,
+    }
+}
+
+/// Rows with a series among the films of the first.
+fn rows_with_a_series(sizes: &[usize]) -> Vec<Row> {
+    let mut listing = rows(sizes);
+    listing[0].films.push(prisoner());
+    listing
 }
 
 fn rows(sizes: &[usize]) -> Vec<Row> {
@@ -1870,11 +1893,11 @@ fn a_page_gives_rows_in_the_channels_shapes() {
     assert_eq!(
         rows,
         [
-            // Posters, without the series, then the page the heading links to.
+            // Posters, the series among them, then the page the heading links to.
             (
                 "Fresh",
                 Shape::Poster,
-                vec!["film0001", "film0002", "more-abcd1234"]
+                vec!["film0001", "seri0001", "film0002", "more-abcd1234"]
             ),
             // Tiles with no heading of their own; the link off the Channel is no card.
             ("Browse", Shape::Square, vec!["discover-shorts", "new"]),
@@ -2124,4 +2147,263 @@ fn rows_missing_a_page_are_shown_but_read_again_next_visit() {
     let offline = || Err("offline".to_owned());
     let replies = load(&cache, &offline, now + Duration::from_secs(120));
     assert!(matches!(&replies[..], [Reply { rows: Ok(rows), stale: false }] if rows.len() == 2));
+}
+
+#[test]
+fn a_series_page_gives_its_episodes() {
+    let details = parse_series(SERIES_PAGE, SERIES_LINK);
+    assert_eq!(details.directors, vec!["Various"]);
+    assert_eq!(details.year, "1967");
+    // Under a series' name the Channel writes how many episodes it holds, not a running time.
+    assert_eq!(details.length, "17 Episodes");
+    assert!(details.synopsis.starts_with("Long before TWIN PEAKS"));
+    let episodes: Vec<_> = details
+        .episodes
+        .iter()
+        .map(|episode| (episode.id.as_str(), episode.title.as_str()))
+        .collect();
+    assert_eq!(
+        episodes,
+        [
+            ("VeqHdsCt", "S1 E1 · Arrival"),
+            ("GohO5oMt", "S1 E2 · The Chimes of Big Ben"),
+            ("L0S5eVu5", "S1 E3 · A.B. and C."),
+        ]
+    );
+    let first = &details.episodes[0];
+    assert_eq!(first.kind, Kind::Episode);
+    assert_eq!(first.length, "51 min");
+    // Episodes have no page of their own: they play on their series'.
+    assert_eq!(
+        first.link.as_deref(),
+        Some(
+            "https://www.criterionchannel.com/series/u6s4Vv2S/the-prisoner?play=1&mediaId=VeqHdsCt"
+        )
+    );
+    assert_eq!(
+        first.image,
+        "https://img.jwplayer.com/v1/media/VeqHdsCt/images/default_16x9.webp?width=480"
+    );
+    // A film's page has no episode list, and is no less complete for it.
+    assert!(parse_series(FILM_PAGE, SERIES_LINK).episodes.is_empty());
+}
+
+#[test]
+fn a_series_lists_its_episodes_and_plays_them() {
+    let mut state = opened(&[2]);
+    state.accept_criterion(Reply {
+        rows: Ok(rows_with_a_series(&[2])),
+        stale: false,
+    });
+    state.direction(Direction::Right, &[]);
+    state.direction(Direction::Right, &[]);
+    assert_eq!(state.focus, Target::Film(0, 2));
+    // OK opens the series' detail page, like a film's, and asks for its page.
+    assert_eq!(state.activate(), vec![]);
+    assert_eq!(state.focus, Target::CriterionPlay);
+    let asked = state.criterion_details_request().unwrap();
+    assert_eq!((asked.id.as_str(), asked.kind), ("u6s4Vv2S", Kind::Series));
+    state.accept_criterion_details((asked.id, Ok(parse_series(SERIES_PAGE, SERIES_LINK))));
+    assert_eq!(state.criterion.detail.as_ref().unwrap().episodes().len(), 3);
+
+    // Down from Play reaches the episodes, Left and Right move along them.
+    state.direction(Direction::Down, &[]);
+    assert_eq!(state.focus, Target::CriterionEpisode(0));
+    state.direction(Direction::Right, &[]);
+    state.direction(Direction::Right, &[]);
+    state.direction(Direction::Right, &[]);
+    assert_eq!(state.focus, Target::CriterionEpisode(2), "the last of them");
+    state.direction(Direction::Left, &[]);
+    assert_eq!(state.focus, Target::CriterionEpisode(1));
+    assert_eq!(
+        state.activate(),
+        vec![Effect::LaunchTitle {
+            app: PLAYER.into(),
+            service: SERVICE.into(),
+            link: format!("{SERIES_LINK}?play=1&mediaId=GohO5oMt"),
+        }]
+    );
+    // Up returns to Play, which starts the first episode.
+    state.direction(Direction::Up, &[]);
+    assert_eq!(state.focus, Target::CriterionPlay);
+    assert_eq!(
+        state.activate(),
+        vec![Effect::LaunchTitle {
+            app: PLAYER.into(),
+            service: SERVICE.into(),
+            link: format!("{SERIES_LINK}?play=1&mediaId=VeqHdsCt"),
+        }]
+    );
+    // Back leaves the detail page for the card it was opened from.
+    state.back();
+    assert_eq!(state.focus, Target::Film(0, 2));
+}
+
+#[test]
+fn a_series_whose_page_is_not_read_yet_opens_at_the_channels_own() {
+    let mut state = opened(&[2]);
+    state.accept_criterion(Reply {
+        rows: Ok(rows_with_a_series(&[2])),
+        stale: false,
+    });
+    state.direction(Direction::Right, &[]);
+    state.direction(Direction::Right, &[]);
+    state.activate();
+    let asked = state.criterion_details_request().unwrap();
+    state.accept_criterion_details((asked.id, Err("offline".into())));
+    // Nothing to list and nothing to start: the Channel's own page, which plays it.
+    assert_eq!(state.criterion.detail.as_ref().unwrap().episodes(), []);
+    state.direction(Direction::Down, &[]);
+    assert_eq!(state.focus, Target::CriterionPlay, "no episodes to reach");
+    assert_eq!(
+        state.activate(),
+        vec![Effect::LaunchTitle {
+            app: PLAYER.into(),
+            service: SERVICE.into(),
+            link: format!("{SERIES_LINK}?play=1"),
+        }]
+    );
+}
+
+#[test]
+fn a_series_detail_page_loads_its_episode_stills() {
+    let mut state = opened(&[2]);
+    state.accept_criterion(Reply {
+        rows: Ok(rows_with_a_series(&[2])),
+        stale: false,
+    });
+    state.criterion_image_requests();
+    state.direction(Direction::Right, &[]);
+    state.direction(Direction::Right, &[]);
+    state.activate();
+    let asked = state.criterion_details_request().unwrap();
+    state.accept_criterion_details((asked.id, Ok(parse_series(SERIES_PAGE, SERIES_LINK))));
+    let (wanted, requests) = state.criterion_image_requests().unwrap();
+    for id in ["VeqHdsCt", "GohO5oMt", "L0S5eVu5"] {
+        assert!(
+            wanted.contains(&image_key(&art_key(Shape::Wide, id))),
+            "{id}"
+        );
+        assert!(
+            requests.iter().any(|request| request.url.contains(id)),
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn search_finds_the_channels_series_though_the_catalog_lists_none() {
+    let mut state = opened(&[2]);
+    state.accept_criterion(Reply {
+        rows: Ok(rows_with_a_series(&[2])),
+        stale: false,
+    });
+    // TMDB's catalog is films only, however popular they are.
+    state.accept_criterion_catalog(indexing(
+        vec![Listed {
+            film: film("tmdb1", "The Prisoner of Zenda"),
+            original: String::new(),
+            popularity: 99.,
+        }],
+        true,
+    ));
+    state.criterion.query = "the prisoner".into();
+    state.criterion_search_changed();
+    let found: Vec<_> = state.criterion.rows[0]
+        .films
+        .iter()
+        .map(|film| (film.title.as_str(), film.kind))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("The Prisoner", Kind::Series),
+            ("The Prisoner of Zenda", Kind::Film),
+        ],
+        "the series is named exactly, so it comes first"
+    );
+}
+
+#[test]
+fn a_series_detail_page_lays_out_its_episodes_on_screen() {
+    let mut state = opened(&[2]);
+    state.accept_criterion(Reply {
+        rows: Ok(rows_with_a_series(&[2])),
+        stale: false,
+    });
+    state.direction(Direction::Right, &[]);
+    state.direction(Direction::Right, &[]);
+    state.activate();
+    let asked = state.criterion_details_request().unwrap();
+    state.accept_criterion_details((asked.id, Ok(parse_series(SERIES_PAGE, SERIES_LINK))));
+    let controls = |state: &State| -> Vec<(usize, crate::state::Rect)> {
+        crate::tests::scene(state)
+            .controls
+            .into_iter()
+            .filter_map(|control| match control.target {
+                Target::CriterionEpisode(episode) => Some((episode, control.rect)),
+                _ => None,
+            })
+            .collect()
+    };
+    let play = crate::tests::scene(&state)
+        .controls
+        .into_iter()
+        .find(|control| control.target == Target::CriterionPlay)
+        .expect("Play")
+        .rect;
+    let episodes = controls(&state);
+    assert_eq!(
+        episodes
+            .iter()
+            .map(|(episode, _)| *episode)
+            .collect::<Vec<_>>(),
+        [0, 1, 2],
+        "the three the page lists, in order"
+    );
+    for (episode, rect) in &episodes {
+        assert!(rect.y >= play.y + play.h, "episode {episode} is under Play");
+        assert!(
+            rect.x >= 0. && rect.x + rect.w <= 1920.,
+            "episode {episode} across"
+        );
+        assert!(
+            rect.y + rect.h <= 1080.,
+            "episode {episode} down the screen"
+        );
+    }
+    // Side by side, left to right, without overlapping.
+    assert!(episodes[0].1.x < episodes[1].1.x);
+    assert!(episodes[0].1.x + episodes[0].1.w <= episodes[1].1.x);
+
+    // A long series: the row scrolls to keep the focused episode on screen.
+    let mut details = parse_series(SERIES_PAGE, SERIES_LINK);
+    let first = details.episodes[0].clone();
+    details.episodes = (0..10)
+        .map(|index| Film {
+            id: format!("episode{index:02}"),
+            title: format!("S1 E{} · Episode {index}", index + 1),
+            ..first.clone()
+        })
+        .collect();
+    state.accept_criterion_details((prisoner().id, Ok(details)));
+    state.direction(Direction::Down, &[]);
+    for _ in 0..9 {
+        state.direction(Direction::Right, &[]);
+    }
+    assert_eq!(state.focus, Target::CriterionEpisode(9));
+    assert_eq!(
+        state.criterion.detail.as_ref().unwrap().first_episode,
+        10 - EPISODES_VISIBLE
+    );
+    state.criterion.settle();
+    let episodes = controls(&state);
+    assert!(episodes.iter().any(|(episode, _)| *episode == 9));
+    for (episode, rect) in &episodes {
+        // Those drawn beyond the row's edges are clipped, not laid out wrongly.
+        assert!(
+            rect.y + rect.h <= 1080.,
+            "episode {episode} down the screen"
+        );
+    }
 }

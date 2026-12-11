@@ -78,11 +78,14 @@
     return lumaRequest(params, '/api/criterion/sign-in');
   }
 
-  // Whether Luma asked to play a film (its page with `?play=1`), rather than show a page such as
-  // the Channel's search. Only then does a cover hide the Channel's pages until the film plays.
+  // Whether Luma asked to play something (a film's page, or a series' with the episode to play
+  // on it, with `?play=1`), rather than show a page such as the Channel's search. Only then does
+  // a cover hide the Channel's pages until it plays.
   function playsFilm(params) {
     var url = new URL(target(params));
-    return url.pathname.indexOf('/films/') === 0 && url.searchParams.get('play') === '1';
+    var path = url.pathname;
+    var title = path.indexOf('/films/') === 0 || path.indexOf('/series/') === 0;
+    return title && url.searchParams.get('play') === '1';
   }
 
   // One launch of a film: its one-time sign-in code, else its page.
