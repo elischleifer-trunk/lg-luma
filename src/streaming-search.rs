@@ -615,25 +615,12 @@ pub fn cached<T: Serialize + DeserializeOwned>(
 
 impl Source for Live {
     fn criterion(&self, query: &str) -> Option<Result<Vec<crate::criterion::Film>, String>> {
-        let key = crate::criterion::found_key(query);
-        let now = SystemTime::now();
-        if let Some(films) = self.channel_cache.get::<Vec<crate::criterion::Film>>(
-            &key,
-            crate::criterion::FOUND_FRESH,
-            now,
-        ) {
-            return Some(Ok(films));
-        }
-        Some(match crate::criterion::channel_find(&self.channel, query) {
-            Ok(films) => {
-                self.channel_cache.put(&key, &films, now);
-                Ok(films)
-            }
-            Err(error) => {
-                crate::telemetry::log_warn!("criterion", "{error}");
-                Err(error)
-            }
-        })
+        Some(crate::criterion::channel_search(
+            &self.channel_cache,
+            &|query| crate::criterion::channel_find(&self.channel, query),
+            query,
+            SystemTime::now(),
+        ))
     }
 
     fn search(&self, query: &str, country: &str) -> Result<Vec<Show>, Error> {

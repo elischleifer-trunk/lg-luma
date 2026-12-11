@@ -2061,7 +2061,8 @@ impl Service {
             let (source, cache) = (source.clone(), cache.clone());
             std::thread::spawn(move || {
                 while let Ok(query) = find_requests.recv() {
-                    let films = find(&cache, &*source, &query, SystemTime::now());
+                    let films =
+                        channel_search(&cache, &|q| source.find(q), &query, SystemTime::now());
                     if searches.send((query, films)).is_err() {
                         return;
                     }
@@ -2211,10 +2212,11 @@ fn page(
 
 /// What the Channel's search finds, from disk when it was asked lately. A query the user is
 /// still typing becomes several, so the cache keeps every one; a stale copy beats nothing when
-/// the Channel cannot be reached.
-fn find(
+/// the Channel cannot be reached. The Criterion screen and the Search tab both come here, and
+/// share the cache, so one request serves both.
+pub fn channel_search(
     cache: &DiskCache,
-    source: &dyn Source,
+    ask: &dyn Fn(&str) -> Result<Vec<Film>, String>,
     query: &str,
     now: SystemTime,
 ) -> Result<Vec<Film>, String> {
@@ -2222,7 +2224,7 @@ fn find(
     if let Some(films) = cache.get::<Vec<Film>>(&key, FOUND_FRESH, now) {
         return Ok(films);
     }
-    match source.find(query) {
+    match ask(query) {
         Ok(films) => {
             cache.put(&key, &films, now);
             Ok(films)
