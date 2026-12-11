@@ -285,7 +285,10 @@ request covers a whole search, and its free 1,000 requests a day are plenty.
 Press **Down** from the field to reach the results and **OK** to open the selected title in its
 app; **OK** on the field brings the keyboard back, and **Back** returns to the field, then Home.
 Apple TV and Prime Video open straight to the title; other apps may open on their home screen
-instead until their links are confirmed on a TV. Replies and posters are cached beside the preferences, so repeating a search
+instead until their links are confirmed on a TV. Luma's own **Criterion Channel** screen counts
+as one of your apps here: the Channel has no LG app, so a title it carries opens on Luma's page
+for it, with Play. Because Movie of the Night knows only part of the Channel's catalogue, Luma
+also asks the Channel itself what it has for your search. Replies and posters are cached beside the preferences, so repeating a search
 makes no API calls and downloads nothing. The **Apps** page's search box still finds apps.
 
 ### Recent app switching
@@ -350,8 +353,11 @@ then a row for each director and actor whose name matches ("Directed by Akira Ku
 Toshirō Mifune"), those with the most films on the Channel first. Accents, punctuation and
 spacing don't matter ("toshiro" finds Toshirō Mifune), and a film's original title counts too
 ("parapluies" finds _The Umbrellas of Cherbourg_). A title named in full comes before longer
-ones that begin with it. TMDB's catalog lists films only, so the series search finds are the
-ones on the Channel's own rows. Back returns from the results to the field,
+ones that begin with it. TMDB's catalog lists films only and the Channel's rows carry a
+handful of its series, so once typing pauses Luma also asks the Channel's own search and lists
+what it finds beside them: that is what reaches a series such as _The Prisoner_, which the
+Channel carries but links from none of its rows, categories or collections. Those replies are
+kept for an hour and shared with the **Search** tab. Back returns from the results to the field,
 and again to the rows as you left them. Search reads the Channel's whole catalog from TMDB
 (about 3,000 films) at most once a day, so typing costs no metered calls; without a TMDB token
 it covers only the titles of the films in the rows. Directors and actors come from each film's

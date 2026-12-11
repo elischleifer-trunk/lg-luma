@@ -27,6 +27,14 @@ pub fn advance() {
     FIXED.with(|fixed| fixed.set(fixed.get().map(|now| now + FIXED_STEP)));
 }
 
+/// Moves fixed time on by `step`, for tests of waits longer than a frame.
+#[cfg(test)]
+pub fn advance_by(step: Duration) {
+    FIXED.with(|fixed| {
+        fixed.set(Some(fixed.get().unwrap_or_else(Instant::now) + step));
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

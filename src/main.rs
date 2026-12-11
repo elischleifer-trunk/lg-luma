@@ -2145,6 +2145,12 @@ fn run() -> Result<(), String> {
         if let Some(link) = state.criterion_page_request() {
             criterion_catalog.open(&link);
         }
+        if let Some(query) = state.criterion_find_request() {
+            criterion_catalog.find(&query);
+        }
+        for found in criterion_catalog.searched.try_iter() {
+            state.accept_criterion_found(found);
+        }
         for page in criterion_catalog.paged.try_iter() {
             state.accept_criterion_page(page);
         }

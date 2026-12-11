@@ -74,6 +74,13 @@ pub trait Source: Sync {
     fn movie(&self, id: i64) -> Result<MovieDetailsResponse, Error>;
     fn series(&self, id: i64) -> Result<TvSeriesDetailsResponse, Error>;
     fn collection(&self, id: i64) -> Result<CollectionDetailsResponse, Error>;
+    /// What the Criterion Channel's own search finds for the query. The Channel has no LG
+    /// app, so Movie of the Night's data for it is thin: titles it carries are missing from
+    /// the reply above, and some (*The Prisoner*) are listed on other services only. None
+    /// when Luma's Criterion screen is off.
+    fn criterion(&self, _query: &str) -> Option<Result<Vec<crate::criterion::Film>, String>> {
+        None
+    }
 }
 
 /// Ranked results for `query`. Fails only when Movie of the Night does; a TMDB failure falls
@@ -223,6 +230,7 @@ pub fn search_while(
         &tried,
         wanted,
     );
+    offer_criterion(source, query, country, &mut shows);
     Some(Ok(relevance::rank(
         query,
         &shows,
@@ -230,6 +238,67 @@ pub fn search_while(
         services,
         Some(&enrichment),
     )))
+}
+
+/// Adds the Criterion Channel to every show it carries, by asking the Channel's own search
+/// once for what was typed and matching its answers by title and year. Movie of the Night
+/// knows only part of the Channel's catalogue, so without this a title it carries reads as
+/// "Not on your TV's apps" even with the Criterion screen a tap away.
+fn offer_criterion(source: &impl Source, query: &str, country: &str, shows: &mut [Show]) {
+    let Some(Ok(films)) = source.criterion(query) else {
+        return;
+    };
+    for show in shows {
+        let title = crate::streaming::normalize(&show.title);
+        let year = crate::streaming::year(show);
+        let Some(film) = films.iter().find(|film| {
+            crate::streaming::normalize(&film.title) == title
+                // The Channel dates a series by its first year, as Movie of the Night does.
+                && match (year, film.year.parse::<i64>().ok()) {
+                    (Some(ours), Some(theirs)) => (ours - theirs).abs() <= 1,
+                    _ => true,
+                }
+        }) else {
+            continue;
+        };
+        let Some(link) = film.link.clone() else {
+            continue;
+        };
+        let options = show
+            .streaming_options
+            .entry(country.to_owned())
+            .or_default();
+        if options
+            .iter()
+            .any(|option| option.service.id == crate::streaming::CRITERION)
+        {
+            continue;
+        }
+        options.push(motn_api::StreamingOption {
+            service: motn_api::ServiceInfo {
+                id: crate::streaming::CRITERION.into(),
+                name: "The Criterion Channel".into(),
+                home_page: crate::criterion::ORIGIN.into(),
+                theme_color_code: String::new(),
+                image_set: motn_api::ServiceImageSet {
+                    light_theme_image: String::new(),
+                    dark_theme_image: String::new(),
+                    white_image: String::new(),
+                },
+            },
+            r#type: crate::streaming::StreamingOptionType::Subscription,
+            addon: None,
+            link,
+            video_link: None,
+            quality: None,
+            audios: Vec::new(),
+            subtitles: Vec::new(),
+            price: None,
+            expires_soon: false,
+            expires_on: None,
+            available_since: 0,
+        });
+    }
 }
 
 /// The text with its last word lengthened, and that text's TMDB results, when the word typed
@@ -469,6 +538,8 @@ fn expand_franchises(
 pub struct Live {
     motn: motn_api::Client,
     tmdb: Option<tmdb_api::Client>,
+    /// For the Criterion Channel, which is no API client: its own connections.
+    channel: ureq::Agent,
     cache: DiskCache,
     /// The origins the clients call, for [`Live::warm`].
     origins: Vec<Http>,
@@ -483,6 +554,7 @@ impl Live {
         Some(Self {
             motn: motn_api::Client::new(motn.clone()),
             tmdb: tmdb.clone().map(tmdb_api::Client::new),
+            channel: ureq::Agent::new_with_defaults(),
             cache,
             origins: std::iter::once(motn).chain(tmdb).collect(),
         })
@@ -537,6 +609,27 @@ pub fn cached<T: Serialize + DeserializeOwned>(
 }
 
 impl Source for Live {
+    fn criterion(&self, query: &str) -> Option<Result<Vec<crate::criterion::Film>, String>> {
+        let key = crate::criterion::found_key(query);
+        let now = SystemTime::now();
+        if let Some(films) =
+            self.cache
+                .get::<Vec<crate::criterion::Film>>(&key, crate::criterion::FOUND_FRESH, now)
+        {
+            return Some(Ok(films));
+        }
+        Some(match crate::criterion::channel_find(&self.channel, query) {
+            Ok(films) => {
+                self.cache.put(&key, &films, now);
+                Ok(films)
+            }
+            Err(error) => {
+                crate::telemetry::log_warn!("criterion", "{error}");
+                Err(error)
+            }
+        })
+    }
+
     fn search(&self, query: &str, country: &str) -> Result<Vec<Show>, Error> {
         cached(
             &self.cache,
