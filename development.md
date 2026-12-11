@@ -765,7 +765,9 @@ stills loaded like any card's (`Shape::Wide`, `Browser::nearby`). Play starts th
 episode, or the series' own page when its page has not been read. `deeplink` keeps a valid
 `mediaId` and drops anything else, `platform` waits for the player's Play button on a series'
 page as on a film's, and the player covers the Channel's pages while either loads
-(`playsFilm`).
+(`playsFilm`). The parameters themselves come from the Channel's own client script and have
+not been checked on a TV: what Luma sends is settled, what the Channel's player then does with
+`mediaId` there is not, so the README promises only that an episode opens in the player.
 
 ## Criterion player sign-in
 
