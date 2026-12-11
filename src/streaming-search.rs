@@ -162,6 +162,9 @@ pub fn search_while(
     };
     let mut seen = HashSet::new();
     shows.retain(|show| seen.insert(show.tmdb_id.clone()));
+    // Before the rankings part ways: without a TMDB token, and when TMDB is down, results
+    // still come back below, and the Channel's titles belong in those too.
+    offer_criterion(source, query, country, &mut shows);
     let results = match tmdb {
         Some(Ok(results)) => results,
         Some(Err(error)) => {
@@ -230,7 +233,6 @@ pub fn search_while(
         &tried,
         wanted,
     );
-    offer_criterion(source, query, country, &mut shows);
     Some(Ok(relevance::rank(
         query,
         &shows,
@@ -541,6 +543,8 @@ pub struct Live {
     /// For the Criterion Channel, which is no API client: its own connections.
     channel: ureq::Agent,
     cache: DiskCache,
+    /// The Channel screen's own cache, shared so one answer from it serves both.
+    channel_cache: DiskCache,
     /// The origins the clients call, for [`Live::warm`].
     origins: Vec<Http>,
 }
@@ -548,14 +552,15 @@ pub struct Live {
 impl Live {
     /// None until a Movie of the Night key is stored; TMDB is optional. Keep it between
     /// searches: it holds the open connections.
-    pub fn new(keys: &Keys, cache: DiskCache) -> Option<Self> {
+    pub fn new(keys: &Keys, cache: DiskCache, channel_cache: DiskCache) -> Option<Self> {
         let motn = keys.motn_http()?;
         let tmdb = keys.tmdb_http();
         Some(Self {
             motn: motn_api::Client::new(motn.clone()),
             tmdb: tmdb.clone().map(tmdb_api::Client::new),
-            channel: ureq::Agent::new_with_defaults(),
+            channel: crate::criterion::channel_agent(),
             cache,
+            channel_cache,
             origins: std::iter::once(motn).chain(tmdb).collect(),
         })
     }
@@ -612,15 +617,16 @@ impl Source for Live {
     fn criterion(&self, query: &str) -> Option<Result<Vec<crate::criterion::Film>, String>> {
         let key = crate::criterion::found_key(query);
         let now = SystemTime::now();
-        if let Some(films) =
-            self.cache
-                .get::<Vec<crate::criterion::Film>>(&key, crate::criterion::FOUND_FRESH, now)
-        {
+        if let Some(films) = self.channel_cache.get::<Vec<crate::criterion::Film>>(
+            &key,
+            crate::criterion::FOUND_FRESH,
+            now,
+        ) {
             return Some(Ok(films));
         }
         Some(match crate::criterion::channel_find(&self.channel, query) {
             Ok(films) => {
-                self.cache.put(&key, &films, now);
+                self.channel_cache.put(&key, &films, now);
                 Ok(films)
             }
             Err(error) => {
@@ -782,7 +788,7 @@ pub struct Service {
 }
 
 impl Service {
-    pub fn new(keys: PathBuf, cache: DiskCache) -> Self {
+    pub fn new(keys: PathBuf, cache: DiskCache, channel_cache: DiskCache) -> Self {
         let (sender, jobs) = mpsc::channel::<Message>();
         let (replies, receiver) = mpsc::channel();
         let newest = Arc::new(AtomicU64::new(0));
@@ -798,7 +804,8 @@ impl Service {
                 }
                 let stored = streaming_keys::load(&keys);
                 if live.as_ref().is_none_or(|(keys, _)| *keys != stored) {
-                    live = Live::new(&stored, cache.clone()).map(|live| (stored, live));
+                    live = Live::new(&stored, cache.clone(), channel_cache.clone())
+                        .map(|live| (stored, live));
                 }
                 let live = live.as_ref().map(|(_, live)| live);
                 let job = match message {

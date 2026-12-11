@@ -115,6 +115,8 @@ const FOUND_READ: usize = 200;
 /// characters is not asked at all: the rows and the catalog answer those on their own.
 const FOUND_DEBOUNCE: Duration = Duration::from_millis(400);
 const FOUND_MIN: usize = 3;
+/// Answers from the Channel kept for this visit, oldest dropped first.
+const FOUND_KEPT: usize = 8;
 const FOUND_LIMIT: usize = 40;
 /// Episode cards on screen at once on a series' detail page.
 pub const EPISODES_VISIBLE: usize = 5;
@@ -1535,11 +1537,46 @@ pub fn search_all(query: &str, indexes: &[&[Indexed]]) -> Vec<Film> {
             .then(a.3.cmp(&b.3))
             .then(a.4.cmp(&b.4))
     });
-    found
-        .into_iter()
-        .take(RESULT_LIMIT)
-        .map(|(_, _, _, which, index)| indexes[which][index].listed.film.clone())
-        .collect()
+    // One title can reach search from more than one index: a series on the rows is also in
+    // the Channel's answer under the same ID, and a catalog film's copy on the Channel
+    // carries a different ID but the same name and year. Keep the first of each, upgraded
+    // to whichever copy already knows its page on the Channel.
+    let mut films: Vec<Film> = Vec::new();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for (_, _, _, which, index) in found {
+        let film = &indexes[which][index].listed.film;
+        let name = format!(
+            "{}\u{1}{:?}",
+            crate::streaming::normalize(&film.title),
+            film.kind
+        );
+        // Two films of one name are two films (*Solaris* was made twice), unless one of the
+        // copies says nothing about when it was made.
+        let same_year =
+            |kept: &Film| kept.year.is_empty() || film.year.is_empty() || kept.year == film.year;
+        let at = by_id.get(&film.id).copied().or_else(|| {
+            let known = by_name.get(&name)?;
+            known.iter().copied().find(|&at| same_year(&films[at]))
+        });
+        match at {
+            Some(at) => {
+                // Keep the copy that already knows its page on the Channel.
+                if films[at].link.is_none() && film.link.is_some() {
+                    films[at] = film.clone();
+                }
+            }
+            None => {
+                by_id.insert(film.id.clone(), films.len());
+                by_name.entry(name).or_default().push(films.len());
+                films.push(film.clone());
+                if films.len() >= RESULT_LIMIT {
+                    break;
+                }
+            }
+        }
+    }
+    films
 }
 
 // ---- People ---------------------------------------------------------------------------------
@@ -1673,6 +1710,18 @@ pub fn criterion_link(show: &crate::motn_api::Show) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Connections to the Channel, as every Luma request to it is made: bounded, no redirects
+/// and no proxy, so a stalled reply cannot hold a worker up (agents.md).
+pub fn channel_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(20)))
+        .max_redirects(0)
+        .proxy(None)
+        .http_status_as_error(false)
+        .build()
+        .new_agent()
+}
+
 /// The Channel's own search, for the Search tab: one request for the query the viewer typed,
 /// the same the Criterion screen makes. Callers keep the reply (`criterion:found:<query>`).
 pub fn channel_find(agent: &ureq::Agent, query: &str) -> Result<Vec<Film>, String> {
@@ -1748,12 +1797,12 @@ enum Request {
     },
     Details(Film),
     Page(String),
-    Find(String),
 }
 
 pub struct Service {
     sender: mpsc::Sender<Request>,
     rows: mpsc::Sender<()>,
+    finds: mpsc::Sender<String>,
     catalog: mpsc::Sender<()>,
     pub receiver: mpsc::Receiver<Reply>,
     /// The whole catalog for search; empty when it cannot be had.
@@ -1933,13 +1982,7 @@ impl Network {
 impl Service {
     /// `keys`: where Luma keeps its search keys (`streaming_keys::path`).
     pub fn new(cache: DiskCache, keys: Option<PathBuf>) -> Self {
-        let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(20)))
-            .max_redirects(0)
-            .proxy(None)
-            .http_status_as_error(false)
-            .build()
-            .new_agent();
+        let agent = channel_agent();
         Self::with_source(cache, Network { keys, agent })
     }
 
@@ -1950,6 +1993,7 @@ impl Service {
         let (links, resolved) = mpsc::channel();
         let (descriptions, described) = mpsc::channel();
         let (pages, paged) = mpsc::channel();
+        let (finds, find_requests) = mpsc::channel::<String>();
         let (searches, searched) = mpsc::channel();
         // The catalog takes a minute to read on the TV: its own thread, so Play is not kept
         // waiting behind it.
@@ -2010,6 +2054,20 @@ impl Service {
                 }
             });
         }
+        // The Channel's own search is asked on its own thread, so a film's page and Play are
+        // not kept waiting behind it. Typing queues little: a query is asked once a visit,
+        // and only after a pause in typing.
+        {
+            let (source, cache) = (source.clone(), cache.clone());
+            std::thread::spawn(move || {
+                while let Ok(query) = find_requests.recv() {
+                    let films = find(&cache, &*source, &query, SystemTime::now());
+                    if searches.send((query, films)).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
         std::thread::spawn(move || {
             while let Ok(request) = requests.recv() {
                 match request {
@@ -2031,18 +2089,13 @@ impl Service {
                             return;
                         }
                     }
-                    Request::Find(query) => {
-                        let films = find(&cache, &*source, &query, SystemTime::now());
-                        if searches.send((query, films)).is_err() {
-                            return;
-                        }
-                    }
                 }
             }
         });
         Self {
             sender,
             rows,
+            finds,
             catalog,
             receiver,
             indexed,
@@ -2081,7 +2134,7 @@ impl Service {
 
     /// Asks the Channel's own search for a query; the answer arrives on `searched`.
     pub fn find(&self, query: &str) {
-        let _ = self.sender.send(Request::Find(query.to_owned()));
+        let _ = self.finds.send(query.to_owned());
     }
 
     /// Asks for a film's details; the answer arrives on `described`.
@@ -2502,15 +2555,16 @@ pub struct Browser {
     pub catalog: Vec<Indexed>,
     /// The series on the Channel's rows, for search: TMDB's catalog lists none.
     series: Vec<Indexed>,
-    /// What the Channel's own search last answered, and for which query. The rows and TMDB
-    /// between them miss titles the Channel carries (a series on none of its rows, a film
-    /// TMDB's provider data does not place here), which only its search knows.
-    found: Vec<Indexed>,
-    found_for: String,
+    /// What the Channel's own search answered, by the query asked, newest last. The rows and
+    /// TMDB between them miss titles the Channel carries (a series on none of its rows, a
+    /// film TMDB's provider data does not place here), which only its search knows. Every
+    /// answer of this visit is searched, not just the latest, so a query typed again is
+    /// answered from here rather than asked for twice.
+    found: Vec<(String, Vec<Indexed>)>,
     /// When the query last changed, so the Channel is asked once typing pauses.
     typed_at: Option<Instant>,
-    /// Queries already asked of the Channel, so a letter deleted asks nothing again.
-    asked: HashSet<String>,
+    /// Queries asked of the Channel and not yet answered.
+    asking: HashSet<String>,
     /// Where each catalog film is in `catalog`, by TMDB's ID.
     by_tmdb: HashMap<u64, usize>,
     /// The Channel's directors and actors, for search; empty until their credits are read.
@@ -2638,6 +2692,12 @@ impl Browser {
             return &channel.rows;
         }
         self.below.first().map_or(&self.rows, |home| &home.rows)
+    }
+
+    /// Whether the Channel has already answered this query, or is about to.
+    fn answered(&self, query: &str) -> bool {
+        let query = query.trim().to_lowercase();
+        self.asking.contains(&query) || self.found.iter().any(|(asked, _)| *asked == query)
     }
 
     /// Indexes the series on the Channel's rows for search, after the rows change.
@@ -3503,29 +3563,36 @@ impl State {
         let now = crate::clock::now();
         let browser = &mut self.criterion;
         let query = browser.query.trim().to_owned();
-        if query.chars().count() < FOUND_MIN {
+        if query.chars().count() < FOUND_MIN || browser.answered(&query) {
             return None;
         }
         if now < browser.typed_at? + FOUND_DEBOUNCE {
             return None;
         }
         browser.typed_at = None;
-        browser.asked.insert(query.to_lowercase()).then_some(query)
+        browser.asking.insert(query.to_lowercase()).then_some(query)
     }
 
     /// What the Channel's search answered. A reply for an older query is kept all the same:
     /// its titles are searched again against what is typed now.
     pub fn accept_criterion_found(&mut self, (query, films): Found) {
+        let browser = &mut self.criterion;
+        browser.asking.remove(&query.to_lowercase());
         let Ok(films) = films else {
             return;
         };
-        let browser = &mut self.criterion;
-        browser.found = index(films.into_iter().map(|film| Listed {
+        let answer = index(films.into_iter().map(|film| Listed {
             film,
             original: String::new(),
             popularity: 0.,
         }));
-        browser.found_for = query;
+        let key = query.to_lowercase();
+        browser.found.retain(|(asked, _)| *asked != key);
+        browser.found.push((key, answer));
+        // A visit's answers are kept, not every one ever given.
+        if browser.found.len() > FOUND_KEPT {
+            browser.found.remove(0);
+        }
         if !browser.query.trim().is_empty() {
             self.criterion_search_changed();
         }
@@ -3538,24 +3605,23 @@ impl State {
             self.end_criterion_search();
             return;
         }
-        if browser.query.trim() != browser.found_for {
+        if !browser.answered(&browser.query) {
             browser.typed_at = Some(crate::clock::now());
         }
         // TMDB's catalog is films only, so the Channel's own rows supply the series; without
         // a catalog those rows are all search has, films included.
         // The Channel's own search knows titles neither TMDB nor the rows do; it answers a
         // moment later, so what is already here is searched meanwhile.
-        let films = if browser.catalog.is_empty() {
-            search_all(
-                &browser.query,
-                &[&index_rows(browser.channel_rows()), &browser.found],
-            )
-        } else {
-            search_all(
-                &browser.query,
-                &[&browser.catalog, &browser.series, &browser.found],
-            )
+        let rows = browser
+            .catalog
+            .is_empty()
+            .then(|| index_rows(browser.channel_rows()));
+        let mut indexes: Vec<&[Indexed]> = match &rows {
+            Some(rows) => vec![rows],
+            None => vec![&browser.catalog, &browser.series],
         };
+        indexes.extend(browser.found.iter().map(|(_, answer)| answer.as_slice()));
+        let films = search_all(&browser.query, &indexes);
         let language = self.preferences.language;
         // A row of films by title, then a row for each director and actor found.
         let mut rows = Vec::new();

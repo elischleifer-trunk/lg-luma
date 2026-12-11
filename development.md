@@ -716,9 +716,13 @@ link only part of its catalogue, and nothing links _The Prisoner_ — not its ho
 of its sixteen categories or sixty-four collections — though the Channel carries it. So once
 typing pauses (`FOUND_DEBOUNCE`, from `FOUND_MIN` characters) Luma asks the Channel's own
 search, `/api/search?q=`, the request its web client makes, and indexes what comes back
-(`parse_found`, `Browser::found`) as a third index for `search_all`. Each query is asked once
-per screen (`Browser::asked`) and the reply is kept for an hour (`FOUND_FRESH`) under
-`criterion:found:<query>`, a key the Search tab shares, so one request serves both. The
+(`parse_found`, `Browser::found`) as further indexes for `search_all`, which drops the
+duplicates the indexes share. Every answer of a visit is searched, not just the latest, so a
+query typed again is answered from what is already held; a query already asked or still
+unanswered is not asked twice (`Browser::answered`). Answers are kept for an hour
+(`FOUND_FRESH`) under `criterion:found:<query>` in `criterion-cache`, which the Search tab
+reads and writes too, so one request serves both. The Channel's search has its own worker
+thread, so a film's page and Play never queue behind it. The
 Channel matches loosely — "the prisoner" answers with _The Shop Around the Corner_ — so its
 answers are ranked again by Luma's own tiers rather than shown in its order. Supplements
 (extras, trailers) carry `/supplements/` links, which `watch_link` drops, as the rows do. The

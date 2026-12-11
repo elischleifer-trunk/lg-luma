@@ -77,6 +77,15 @@ impl DiskCache {
         Self::new(preferences.with_file_name("streaming-cache"), DEFAULT_LIMIT)
     }
 
+    /// The Criterion Channel's cache directory beside the preferences. The Channel screen's
+    /// worker and the Search tab share it, so one answer from the Channel serves both.
+    pub fn criterion_beside(preferences: &Path) -> Self {
+        Self::new(
+            preferences.with_file_name("criterion-cache"),
+            8 * 1024 * 1024,
+        )
+    }
+
     /// The poster directory beside the preferences.
     pub fn posters_beside(preferences: &Path) -> Self {
         Self::new(

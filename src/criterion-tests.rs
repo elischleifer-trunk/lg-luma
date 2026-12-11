@@ -2482,6 +2482,82 @@ fn the_channel_is_asked_only_once_typing_pauses_and_only_for_enough_of_a_word() 
 }
 
 #[test]
+fn one_card_for_a_title_the_rows_the_catalog_and_the_channel_all_know() {
+    let mut state = opened(&[2]);
+    state.accept_criterion(Reply {
+        rows: Ok(rows_with_a_series(&[2])),
+        stale: false,
+    });
+    // TMDB's catalog knows one of the films the Channel's answer carries, under its own ID
+    // and with no page on the Channel.
+    state.accept_criterion_catalog(indexing(
+        vec![listed(10, "The Shop Around the Corner", "", 9.)],
+        true,
+    ));
+    state.criterion.query = "the prisoner".into();
+    state.criterion_search_changed();
+    crate::clock::advance_by(FOUND_DEBOUNCE);
+    let asked = state.criterion_find_request().expect("asks the Channel");
+    state.accept_criterion_found((asked, Ok(parse_found(SEARCH_REPLY).unwrap())));
+    let found = |state: &State| -> Vec<Film> { state.criterion.rows[0].films.clone() };
+    // The series is on a row and in the Channel's answer, under the same ID.
+    assert_eq!(
+        found(&state)
+            .iter()
+            .map(|film| film.title.clone())
+            .collect::<Vec<_>>(),
+        ["The Prisoner"]
+    );
+    // The film is in the catalog and in the Channel's answer, under different IDs.
+    state.criterion.query = "the shop around the corner".into();
+    state.criterion_search_changed();
+    let films = found(&state);
+    assert_eq!(
+        films
+            .iter()
+            .map(|film| film.title.clone())
+            .collect::<Vec<_>>(),
+        ["The Shop Around the Corner"]
+    );
+    assert_eq!(
+        films[0].link.as_deref(),
+        Some("https://www.criterionchannel.com/films/heZPFVpH/the-shop-around-the-corner"),
+        "the copy that already knows its page on the Channel"
+    );
+}
+
+#[test]
+fn a_query_typed_again_is_answered_without_asking_the_channel_twice() {
+    let mut state = opened(&[2]);
+    state.accept_criterion_catalog(indexing(Vec::new(), true));
+    state.criterion.query = "the prisoner".into();
+    state.criterion_search_changed();
+    crate::clock::advance_by(FOUND_DEBOUNCE);
+    let asked = state.criterion_find_request().expect("asks the Channel");
+    state.accept_criterion_found((asked, Ok(parse_found(SEARCH_REPLY).unwrap())));
+    // A letter deleted, then typed again.
+    state.criterion.query = "the prisone".into();
+    state.criterion_search_changed();
+    state.criterion.query = "the prisoner".into();
+    state.criterion_search_changed();
+    crate::clock::advance_by(FOUND_DEBOUNCE);
+    assert_eq!(
+        state.criterion_find_request(),
+        None,
+        "the Channel has already answered this one"
+    );
+    assert_eq!(
+        state.criterion.rows[0]
+            .films
+            .iter()
+            .map(|film| film.title.clone())
+            .collect::<Vec<_>>(),
+        ["The Prisoner"],
+        "and its answer is still searched"
+    );
+}
+
+#[test]
 fn a_series_detail_page_lays_out_its_episodes_on_screen() {
     let mut state = opened(&[2]);
     state.accept_criterion(Reply {
