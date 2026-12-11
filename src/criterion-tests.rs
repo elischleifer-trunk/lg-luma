@@ -2299,14 +2299,14 @@ fn search_finds_the_channels_series_though_the_catalog_lists_none() {
         stale: false,
     });
     // TMDB's catalog is films only, however popular they are.
-    state.accept_criterion_catalog(Indexing {
-        films: index(vec![Listed {
+    state.accept_criterion_catalog(indexing(
+        vec![Listed {
             film: film("tmdb1", "The Prisoner of Zenda"),
             original: String::new(),
             popularity: 99.,
-        }]),
-        fresh: true,
-    });
+        }],
+        true,
+    ));
     state.criterion.query = "the prisoner".into();
     state.criterion_search_changed();
     let found: Vec<_> = state.criterion.rows[0]
