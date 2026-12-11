@@ -160,7 +160,7 @@ fn home_relaunch_dismisses_recents_and_ignores_its_pending_reply() {
     assert!(state.overlay.is_none());
 }
 
-fn scene(state: &State) -> view::Scene {
+pub(crate) fn scene(state: &State) -> view::Scene {
     let assets = view::Assets {
         root: PathBuf::new(),
         version: "test".into(),

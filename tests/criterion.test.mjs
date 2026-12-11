@@ -86,6 +86,12 @@ test('only a launch that plays a film is covered while it loads', () => {
   assert.equal(playsFilm({ target: `${ORIGIN}/search?q=laura` }), false);
   assert.equal(playsFilm({ target: 'https://evil.example/films/x?play=1' }), false);
   assert.equal(playsFilm({}), false);
+  // An episode plays on its series' page, so that is covered too.
+  assert.equal(
+    playsFilm({ target: `${ORIGIN}/series/u6s4Vv2S/the-prisoner?play=1&mediaId=VeqHdsCt` }),
+    true,
+  );
+  assert.equal(playsFilm({ target: `${ORIGIN}/series/u6s4Vv2S/the-prisoner` }), false);
   const code = '0123456789abcdef0123456789abcdef';
   assert.equal(launchKey({ code, target: `${ORIGIN}/films/x?play=1` }), code);
   assert.equal(launchKey({ target: `${ORIGIN}/films/x?play=1` }), `${ORIGIN}/films/x?play=1`);

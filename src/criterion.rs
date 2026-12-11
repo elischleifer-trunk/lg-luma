@@ -15,18 +15,26 @@
 //!   pages, and Back returns to the card. A row drawn from a larger category ends with
 //!   "See more", which opens all of it. Pages are read when opened and kept for half a day.
 //!
-//! Series, extras and promotions are left out. The pages' class names are generated and change
+//! - Series are cards like films. Their page lists their episodes, which the detail page
+//!   shows as a row of its own; OK on one plays it, and Play starts the first. Episodes have
+//!   no page on the Channel, so they play on their series' page (`?play=1&mediaId=<id>`),
+//!   which is what the Channel's own episode cards do.
+//!
+//! Extras and promotions are left out. The pages' class names are generated and change
 //! between deployments; parsing relies only on their stable parts: `<section>`s, `<h2>`
 //! headings, lists whose class ends in `_rail` or `_grid`, `--card-aspect-ratio`, the
-//! `/films/<id>/<slug>` and page links, the card titles' element IDs and a few class suffixes
-//! (`_metaLeft`, `_metaFilmCount`, `_body`, `_description`). Artwork comes from the Channel's
-//! video host by film ID, or for tiles and heroes from the Channel's own image host.
+//! `/films/<id>/<slug>` and `/series/<id>/<slug>` links, page links, the card titles' element
+//! IDs, the episode cards' `data-mediaid`, and a few class suffixes (`_metaLeft`,
+//! `_metaRight`, `_metaFilmCount`, `_metaRow`, `_episodeList`, `_body`, `_description`).
+//! Artwork comes from the Channel's video host by film, series or episode ID, or for tiles
+//! and heroes from the Channel's own image host.
 //!
 //! Luma's search partners fill in when their keys are stored (Settings → Search, or Home
 //! Assistant):
 //! - TMDB lists the Channel's whole catalog by its watch-provider data, for search. When the
 //!   Channel's pages cannot be read, it also gives the rows: Popular, Top Rated, Recently
-//!   Released and a row per genre.
+//!   Released and a row per genre. It lists films only: the series search finds are the ones
+//!   on the Channel's own rows.
 //! - Movie of the Night, whose quota is small, is asked only when a film TMDB listed is chosen,
 //!   for the film's page on the Channel. Links are kept for a month. Without one, the player
 //!   opens the Channel's search for the title.
@@ -85,6 +93,10 @@ const ROW_LIMIT: usize = 40;
 /// from a page of about 70 KB. This only bounds a page that lists far more than that.
 const COLLECTION_LIMIT: usize = 40;
 const FILM_LIMIT: usize = 100;
+/// Episodes kept from a series' page: more than the longest series the Channel carries.
+const EPISODE_LIMIT: usize = 200;
+/// Episode cards on screen at once on a series' detail page.
+pub const EPISODES_VISIBLE: usize = 5;
 const CATALOG_KEY: &str = "criterion:catalog";
 /// The whole catalog is 160-odd TMDB pages, so it is fetched at most once a day.
 const CATALOG_FRESH: Duration = Duration::from_secs(24 * 3600);
@@ -129,9 +141,24 @@ pub struct Film {
 pub enum Kind {
     #[default]
     Film,
+    /// A series on the Channel: its `link` is its page, and its detail page lists the
+    /// episodes that page holds.
+    Series,
+    /// One episode of a series. Episodes have no page of their own on the Channel, so its
+    /// `link` is its series' page with the parameters that start it ([`episode_link`]), and
+    /// its `title` is the Channel's own label for it ("S1 E1 · Arrival"). Episodes are only
+    /// ever on a series' detail page, never in a row.
+    Episode,
     /// A collection, a category or another page of the Channel, which opens as rows of its
     /// own. Its `link` is that page and its `year` says how much it holds ("5 Films").
     Page,
+}
+
+impl Kind {
+    /// Whether the card is something to watch, rather than a page of rows to open.
+    fn watchable(self) -> bool {
+        matches!(self, Self::Film | Self::Series | Self::Episode)
+    }
 }
 
 /// How a row's cards are drawn, after the Channel's own: its rows differ in shape.
@@ -237,12 +264,21 @@ pub struct Details {
     pub synopsis: String,
     /// Filled in when the card lacked them.
     pub year: String,
+    /// A film's running time; a series' episode count, as the Channel writes it under its
+    /// name ("17 Episodes").
     pub length: String,
+    /// A series' episodes, in the order its page lists them; empty for a film. Kept with the
+    /// rest of its details, so a page read once opens from disk.
+    #[serde(default)]
+    pub episodes: Vec<Film>,
 }
 
 impl Details {
     fn is_empty(&self) -> bool {
-        self.synopsis.is_empty() && self.directors.is_empty() && self.cast.is_empty()
+        self.synopsis.is_empty()
+            && self.directors.is_empty()
+            && self.cast.is_empty()
+            && self.episodes.is_empty()
     }
 }
 
@@ -287,8 +323,8 @@ impl Row {
 // ---- Parsing --------------------------------------------------------------------------------
 
 /// The rows of a page of the Channel, in page order: its hero, then each list of cards under
-/// its heading, in the list's own shape. A list holds films and the Channel's pages
-/// (collections, categories); series, extras and promotions are left out, and so is a list
+/// its heading, in the list's own shape. A list holds films, series and the Channel's pages
+/// (collections, categories); extras and promotions are left out, and so is a list
 /// left with fewer than two cards. A row whose heading links to all of it ends with a
 /// "See more" card. A grid of films (a collection's or a category's) becomes untitled rows.
 pub fn parse(html: &str) -> Vec<Row> {
@@ -422,11 +458,21 @@ fn href(html: &str) -> Option<&str> {
     Some(&html[start..end])
 }
 
-/// A link to a film: its address, ID and slug.
-fn film_link(link: &str) -> Option<(String, &str)> {
+/// A link to something a card opens a detail page for: a film's page or a series'. Its
+/// address, ID and which of the two it is.
+fn watch_link(link: &str) -> Option<(String, &str, Kind)> {
     let path = link.strip_prefix(ORIGIN).unwrap_or(link);
-    let (id, slug) = path.strip_prefix("/films/")?.split_once('/')?;
-    (valid_id(id) && valid_slug(slug)).then(|| (format!("{ORIGIN}/films/{id}/{slug}"), id))
+    let (prefix, kind) = [("/films/", Kind::Film), ("/series/", Kind::Series)]
+        .into_iter()
+        .find(|(prefix, _)| path.starts_with(prefix))?;
+    let (id, slug) = path[prefix.len()..].split_once('/')?;
+    (valid_id(id) && valid_slug(slug)).then(|| (format!("{ORIGIN}{prefix}{id}/{slug}"), id, kind))
+}
+
+/// What the player opens to play an episode: its series' page, which the Channel starts the
+/// episode on at once (`play=1`, the parameters its own episode cards use).
+pub fn episode_link(series: &str, media: &str) -> String {
+    format!("{series}?play=1&mediaId={media}")
 }
 
 /// A link to a page of the Channel that opens as rows: its address and an ID for its card.
@@ -485,7 +531,7 @@ fn cards(body: &str, shape: Shape) -> Vec<Film> {
     let mut films: Vec<Film> = Vec::new();
     for item in body.split("<li").skip(1) {
         let Some(link) = href(item) else { continue };
-        let film = if let Some((link, id)) = film_link(link) {
+        let film = if let Some((link, id, kind)) = watch_link(link) {
             let art = match shape {
                 Shape::Poster => "default_2x3",
                 Shape::Edition => "default_bluray",
@@ -501,7 +547,7 @@ fn cards(body: &str, shape: Shape) -> Vec<Film> {
                 image: format!(
                     "{JW_IMAGES}/{id}/images/{art}.webp?fallback=default_16x9&width=480"
                 ),
-                kind: Kind::Film,
+                kind,
             })
         } else if let Some((link, id)) = page_link(link) {
             card_title(item, &id)
@@ -547,8 +593,8 @@ fn attribute(html: &str, name: &str) -> Option<String> {
 /// film or page it opens. `page` is the whole page, where a card may name what it links to.
 fn hero(section: &str, page: &str) -> Option<Row> {
     let link = href(section)?;
-    let (link, id, kind) = match (film_link(link), page_link(link)) {
-        (Some((link, id)), _) => (link, id.to_owned(), Kind::Film),
+    let (link, id, kind) = match (watch_link(link), page_link(link)) {
+        (Some((link, id, kind)), _) => (link, id.to_owned(), kind),
         (None, Some((link, id))) => (link, id, Kind::Page),
         _ => return None,
     };
@@ -615,11 +661,11 @@ fn featured(rows: &[Row]) -> Vec<Collection> {
         .unwrap_or_default()
 }
 
-/// The films a page lists, each once.
+/// The films and series a page lists, each once.
 fn listed_films(html: &str) -> Vec<Film> {
     let mut films: Vec<Film> = Vec::new();
     for film in parse(html).into_iter().flat_map(|row| row.films) {
-        if film.kind == Kind::Film && films.iter().all(|other| other.id != film.id) {
+        if film.kind.watchable() && films.iter().all(|other| other.id != film.id) {
             films.push(film);
         }
     }
@@ -718,7 +764,12 @@ fn heading(section: &str) -> Option<String> {
 
 /// A card's title: the text of its `playlist-card-title-<id>` element.
 fn card_title(section: &str, id: &str) -> Option<String> {
-    let marker = format!(r#"id="playlist-card-title-{id}">"#);
+    titled(section, &format!("playlist-card-title-{id}"))
+}
+
+/// The text of the element with this ID.
+fn titled(section: &str, id: &str) -> Option<String> {
+    let marker = format!(r#"id="{id}">"#);
     let start = section.find(&marker)? + marker.len();
     let end = start + section[start..].find('<')?;
     let title = clean(&section[start..end]);
@@ -737,7 +788,9 @@ fn meta(card: &str, name: &str) -> String {
         .unwrap_or_default()
 }
 
-fn valid_id(id: &str) -> bool {
+/// Whether this is an ID of the Channel's: the characters its films, series and episodes are
+/// named by, in their addresses and in their artwork's.
+pub fn valid_id(id: &str) -> bool {
     (6..=16).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
@@ -854,9 +907,81 @@ pub fn parse_details(html: &str) -> Details {
     details
 }
 
+/// A series' page: its details, with the episodes it lists and the count it shows under its
+/// name. `link` is the series' page, which its episodes play on.
+pub fn parse_series(html: &str, link: &str) -> Details {
+    let mut details = parse_details(html);
+    details.episodes = parse_episodes(html, link);
+    // Under a series' name the Channel writes the year and how many episodes it holds, where
+    // a film's page writes the year and its running time.
+    for fact in meta_row(html) {
+        if fact.contains("Episode") {
+            details.length = fact;
+        } else if details.year.is_empty()
+            && fact.len() == 4
+            && fact.bytes().all(|b| b.is_ascii_digit())
+        {
+            details.year = fact;
+        }
+    }
+    details
+}
+
+/// The episodes a series' page lists, in its order. Each of its cards carries the episode's
+/// video ID as `data-mediaid` and is titled as the Channel titles it ("S1 E1 · Arrival").
+fn parse_episodes(html: &str, link: &str) -> Vec<Film> {
+    let Some(list) = html.find("_episodeList") else {
+        return Vec::new();
+    };
+    let mut episodes: Vec<Film> = Vec::new();
+    for card in html[list..].split(r#"data-mediaid=""#).skip(1) {
+        let Some(end) = card.find('"') else { continue };
+        let id = &card[..end];
+        if !valid_id(id) || episodes.iter().any(|episode| episode.id == id) {
+            continue;
+        }
+        let Some(title) = titled(card, &format!("episode-card-title-{id}")) else {
+            // The list is one run of episode cards; what follows it is another tab's
+            // ("Categories", "Watch More"), whose cards are not episodes.
+            break;
+        };
+        episodes.push(Film {
+            id: id.to_owned(),
+            title,
+            year: String::new(),
+            length: meta(card, "metaRight"),
+            link: Some(episode_link(link, id)),
+            tmdb: None,
+            image: format!("{JW_IMAGES}/{id}/images/default_16x9.webp?width=480"),
+            kind: Kind::Episode,
+        });
+        if episodes.len() == EPISODE_LIMIT {
+            break;
+        }
+    }
+    episodes
+}
+
+/// What the Channel writes under a title's name: a series' year and how many episodes it
+/// holds ("1967", "17 Episodes").
+fn meta_row(html: &str) -> Vec<String> {
+    let Some(start) = html.find(r#"_metaRow">"#) else {
+        return Vec::new();
+    };
+    let row = &html[start..];
+    let row = &row[..row.find("</div>").unwrap_or(row.len())];
+    row.split("<span")
+        .skip(1)
+        .filter_map(|span| {
+            let text = clean(&strip_tags(&span[span.find('>')? + 1..]));
+            (!text.is_empty()).then_some(text)
+        })
+        .collect()
+}
+
 fn read_schema(item: &Value, details: &mut Details) {
     let kind = item["@type"].as_str().unwrap_or_default();
-    if kind != "Movie" && kind != "VideoObject" {
+    if kind != "Movie" && kind != "VideoObject" && kind != "TVSeries" {
         return;
     }
     let names = |value: &Value| -> Vec<String> {
@@ -980,6 +1105,8 @@ pub fn tmdb_details(get: &TmdbGet, id: u64) -> Result<Details, String> {
             .filter(|&minutes| minutes > 0)
             .map(|minutes| running_time(minutes as u32))
             .unwrap_or_default(),
+        // TMDB stands in for films only; series come from the Channel's own pages.
+        episodes: Vec::new(),
     };
     if details.is_empty() {
         Err(format!("TMDB has no details for {id}"))
@@ -992,6 +1119,12 @@ pub fn tmdb_details(get: &TmdbGet, id: u64) -> Result<Details, String> {
 fn film_page(link: &str) -> bool {
     link.strip_prefix(ORIGIN)
         .is_some_and(|path| path.starts_with("/films/"))
+}
+
+/// Whether a link is a series' page on the Channel.
+fn series_page(link: &str) -> bool {
+    link.strip_prefix(ORIGIN)
+        .is_some_and(|path| path.starts_with("/series/"))
 }
 
 // ---- TMDB rows -------------------------------------------------------------------------------
@@ -1250,13 +1383,19 @@ pub fn index(films: impl IntoIterator<Item = Listed>) -> Vec<Indexed> {
         .collect()
 }
 
-/// The films in `rows`, once each, in their order: what search covers without a catalog.
+/// The films and series in `rows`, once each, in their order: what search covers without a
+/// catalog.
 fn index_rows(rows: &[Row]) -> Vec<Indexed> {
+    index_rows_of(rows, &[Kind::Film, Kind::Series])
+}
+
+/// The cards of these kinds in `rows`, once each, in their order.
+fn index_rows_of(rows: &[Row], kinds: &[Kind]) -> Vec<Indexed> {
     let mut seen = HashSet::new();
     index(
         rows.iter()
             .flat_map(|row| &row.films)
-            .filter(|film| film.kind == Kind::Film && seen.insert(film.id.clone()))
+            .filter(|film| kinds.contains(&film.kind) && seen.insert(film.id.clone()))
             .map(|film| Listed {
                 film: film.clone(),
                 original: String::new(),
@@ -1282,23 +1421,44 @@ fn tier(query: &Words, title: &Words) -> u8 {
 /// Films whose title (or original title) matches `query`, best first by [`tier`], then the
 /// most popular. Accents, punctuation and spacing do not matter.
 pub fn search(query: &str, films: &[Indexed]) -> Vec<Film> {
+    search_all(query, &[films])
+}
+
+/// The same across several indexes, ranked together: TMDB's catalog lists no series, so the
+/// Channel's own rows are searched beside it for those.
+pub fn search_all(query: &str, indexes: &[&[Indexed]]) -> Vec<Film> {
     let query = Words::new(query);
-    let mut found: Vec<(u8, f64, usize)> = films
+    // Rank, then the title named in full before longer ones that begin with it, then the
+    // most popular. The Channel's series carry no popularity, so without the first of those
+    // *The Prisoner* would follow every TMDB-listed film whose name begins with it.
+    let mut found: Vec<(u8, bool, f64, usize, usize)> = indexes
         .iter()
         .enumerate()
-        .filter_map(|(index, film)| {
+        .flat_map(|(which, films)| films.iter().enumerate().map(move |film| (which, film)))
+        .filter_map(|(which, (index, film))| {
             let mut rank = tier(&query, &film.title);
+            let mut whole = rank == 0 && film.title.len() == query.len();
             if rank > 0 && !film.original.is_empty() {
-                rank = rank.min(tier(&query, &film.original));
+                let original = tier(&query, &film.original);
+                if original < rank {
+                    rank = original;
+                    whole = original == 0 && film.original.len() == query.len();
+                }
             }
-            (rank < 5).then_some((rank, film.listed.popularity, index))
+            (rank < 5).then_some((rank, !whole, film.listed.popularity, which, index))
         })
         .collect();
-    found.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2)));
+    found.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(a.1.cmp(&b.1))
+            .then(b.2.total_cmp(&a.2))
+            .then(a.3.cmp(&b.3))
+            .then(a.4.cmp(&b.4))
+    });
     found
         .into_iter()
         .take(RESULT_LIMIT)
-        .map(|(_, _, index)| films[index].listed.film.clone())
+        .map(|(_, _, _, which, index)| indexes[which][index].listed.film.clone())
         .collect()
 }
 
@@ -1593,10 +1753,19 @@ impl Source for Network {
         )
     }
 
-    /// From the film's page on the Channel when it is known, else from TMDB.
+    /// From the film's or series' page on the Channel when it is known, else from TMDB.
     fn details(&self, film: &Film) -> Result<Details, String> {
-        if let Some(link) = film.link.as_deref().filter(|link| film_page(link)) {
-            let details = parse_details(&fetch(&self.agent, link)?);
+        if let Some(link) = film
+            .link
+            .as_deref()
+            .filter(|link| film_page(link) || series_page(link))
+        {
+            let page = fetch(&self.agent, link)?;
+            let details = if film.kind == Kind::Series {
+                parse_series(&page, link)
+            } else {
+                parse_details(&page)
+            };
             return if details.is_empty() {
                 Err(format!(
                     "The Criterion Channel page for {} had no details",
@@ -2136,6 +2305,8 @@ pub struct Browser {
     pub query: String,
     /// Every film on the Channel, for search; empty until loaded, or without a TMDB token.
     pub catalog: Vec<Indexed>,
+    /// The series on the Channel's rows, for search: TMDB's catalog lists none.
+    series: Vec<Indexed>,
     /// Where each catalog film is in `catalog`, by TMDB's ID.
     by_tmdb: HashMap<u64, usize>,
     /// The Channel's directors and actors, for search; empty until their credits are read.
@@ -2188,7 +2359,8 @@ struct Channel {
     page: Option<Opened>,
 }
 
-/// A film's page: its backdrop, details and Play, like a streaming service's title page.
+/// A film's page: its backdrop, details and Play, like a streaming service's title page. A
+/// series' page also lists its episodes, in a row of its own under Play.
 pub struct Detail {
     pub film: Film,
     /// Where the film was chosen, for Back. Moves with the film when new rows arrive.
@@ -2202,6 +2374,42 @@ pub struct Detail {
     hero_failed: bool,
     /// Fades in from 0 when opened.
     pub shown: f32,
+    /// A series' episode row: the first episode on screen, and where the row is drawn while
+    /// it glides there.
+    pub first_episode: usize,
+    pub scroll_episode: f32,
+}
+
+impl Detail {
+    /// A series' episodes, once its page has been read; a film has none.
+    pub fn episodes(&self) -> &[Film] {
+        self.details
+            .as_ref()
+            .map_or(&[], |details| details.episodes.as_slice())
+    }
+
+    /// What Play opens: the film itself, or a series' first episode. A series whose page has
+    /// not been read yet opens at its own page, which starts it playing.
+    fn play_film(&self) -> Film {
+        if self.film.kind != Kind::Series {
+            return self.film.clone();
+        }
+        if let Some(first) = self.episodes().first() {
+            return first.clone();
+        }
+        let mut film = self.film.clone();
+        film.link = film.link.map(|link| format!("{link}?play=1"));
+        film
+    }
+
+    /// Scrolls the episode row as little as keeps `episode` on screen.
+    fn reveal_episode(&mut self, episode: usize) {
+        if episode < self.first_episode {
+            self.first_episode = episode;
+        } else if episode >= self.first_episode + EPISODES_VISIBLE {
+            self.first_episode = episode + 1 - EPISODES_VISIBLE;
+        }
+    }
 }
 
 /// Rows kept around the screen's: the one above and those below the ones on screen.
@@ -2223,6 +2431,11 @@ impl Browser {
             .map_or(&self.rows, |channel| &channel.rows)
     }
 
+    /// Indexes the series on the Channel's rows for search, after the rows change.
+    fn index_series(&mut self) {
+        self.series = index_rows_of(self.channel_rows(), &[Kind::Series]);
+    }
+
     /// Cards whose artwork should be loaded, with the shape it is wanted in: those on screen
     /// and just beyond it, top row first.
     fn nearby(&self) -> Vec<(&Film, Shape)> {
@@ -2235,6 +2448,13 @@ impl Browser {
             let cards = first.saturating_sub(CARDS_AROUND)
                 ..(first + row.shape.visible() + CARDS_AROUND).min(row.films.len());
             films.extend(row.films[cards].iter().map(|film| (film, row.shape)));
+        }
+        // The episodes on and just beyond the open series' row.
+        if let Some(detail) = &self.detail {
+            let episodes = detail.episodes();
+            let shown = detail.first_episode.saturating_sub(CARDS_AROUND)
+                ..(detail.first_episode + EPISODES_VISIBLE + CARDS_AROUND).min(episodes.len());
+            films.extend(episodes[shown].iter().map(|film| (film, Shape::Wide)));
         }
         films
     }
@@ -2330,6 +2550,7 @@ impl Browser {
             .collect();
         if let Some(detail) = &mut self.detail {
             detail.shown = 1.;
+            detail.scroll_episode = detail.first_episode as f32;
         }
         self.animated = None;
     }
@@ -2338,7 +2559,9 @@ impl Browser {
     pub fn settling(&self) -> bool {
         self.scroll_row != self.first_row as f32
             || (0..self.rows.len()).any(|row| self.scroll_card(row) != self.first_card(row) as f32)
-            || self.detail.as_ref().is_some_and(|detail| detail.shown < 1.)
+            || self.detail.as_ref().is_some_and(|detail| {
+                detail.shown < 1. || detail.scroll_episode != detail.first_episode as f32
+            })
     }
 
     /// One animation step; whether anything moved.
@@ -2371,6 +2594,8 @@ impl Browser {
         }
         if let Some(detail) = &mut self.detail {
             detail.shown = (detail.shown + dt / 0.22).min(1.);
+            let target = detail.first_episode as f32;
+            approach(&mut detail.scroll_episode, target);
         }
         true
     }
@@ -2483,10 +2708,10 @@ impl State {
                     browser.error = Some(error);
                 }
             }
-            if browser.catalog.is_empty() {
-                // Without a catalog, search covers these rows.
-                self.criterion_search_changed();
-            }
+            browser.index_series();
+            // The rows search draws its series from, and without a catalog its films too,
+            // have changed: search them again.
+            self.criterion_search_changed();
             self.dirty = true;
             return;
         }
@@ -2502,6 +2727,7 @@ impl State {
                         _ => None,
                     };
                     browser.rows = rows;
+                    browser.index_series();
                     browser.first_card = vec![0; browser.rows.len()];
                     browser.first_row = 0;
                     if open {
@@ -2539,7 +2765,15 @@ impl State {
         }
         let browser = &self.criterion;
         let valid = match self.focus {
-            _ if browser.detail.is_some() => self.focus == Target::CriterionPlay,
+            _ if browser.detail.is_some() => match self.focus {
+                Target::CriterionPlay => true,
+                // An episode the page no longer lists: its details were read again.
+                Target::CriterionEpisode(episode) => browser
+                    .detail
+                    .as_ref()
+                    .is_some_and(|detail| episode < detail.episodes().len()),
+                _ => false,
+            },
             Target::Film(row, card) => browser.film(row, card).is_some(),
             Target::CriterionRetry => browser.rows.is_empty() && !browser.searching(),
             Target::CriterionSearch => {
@@ -2584,7 +2818,10 @@ impl State {
             }
             return vec![];
         }
-        // The detail page has only Play.
+        if self.criterion.detail.is_some() {
+            self.criterion_detail_direction(direction);
+            return vec![];
+        }
         let Target::Film(row, card) = self.focus else {
             return vec![];
         };
@@ -2629,16 +2866,61 @@ impl State {
         vec![]
     }
 
+    /// Moving about a detail page: Play, and under it a series' episodes.
+    fn criterion_detail_direction(&mut self, direction: Direction) {
+        let Some(detail) = &mut self.criterion.detail else {
+            return;
+        };
+        let last = match detail.episodes().len() {
+            0 => return,
+            count => count - 1,
+        };
+        let focus = match (&self.focus, direction) {
+            // Down from Play: the leftmost episode on screen.
+            (Target::CriterionPlay, Direction::Down) => detail.first_episode.min(last),
+            (Target::CriterionPlay, _) => return,
+            (Target::CriterionEpisode(_), Direction::Up) => {
+                self.focus = Target::CriterionPlay;
+                self.dirty = true;
+                return;
+            }
+            (Target::CriterionEpisode(episode), Direction::Left) => episode.saturating_sub(1),
+            (Target::CriterionEpisode(episode), Direction::Right) => (episode + 1).min(last),
+            _ => return,
+        };
+        detail.reveal_episode(focus);
+        if self.criterion.animated.is_none() {
+            self.criterion.animated = Some(crate::clock::now());
+        }
+        self.focus = Target::CriterionEpisode(focus);
+        self.dirty = true;
+    }
+
     pub fn criterion_activate(&mut self) -> Vec<Effect> {
         match self.focus {
             Target::Film(row, card) => {
                 self.open_film(row, card);
                 vec![]
             }
-            Target::CriterionPlay => match self.criterion.detail.as_ref().map(|d| d.film.clone()) {
+            Target::CriterionPlay => match self.criterion.detail.as_ref().map(Detail::play_film) {
                 Some(film) => self.play(film),
                 None => vec![],
             },
+            // An episode plays on its series' page, which starts it.
+            Target::CriterionEpisode(episode) => {
+                match self
+                    .criterion
+                    .detail
+                    .as_ref()
+                    .and_then(|detail| detail.episodes().get(episode).filter(|_| !detail.failed))
+                {
+                    Some(episode) => {
+                        let episode = episode.clone();
+                        self.play(episode)
+                    }
+                    None => vec![],
+                }
+            }
             Target::CriterionSearch => {
                 self.open_criterion_search();
                 vec![]
@@ -2692,6 +2974,8 @@ impl State {
             } else {
                 0.
             },
+            first_episode: 0,
+            scroll_episode: 0.,
         });
         if browser.animated.is_none() {
             browser.animated = Some(crate::clock::now());
@@ -2746,6 +3030,7 @@ impl State {
             return false;
         };
         browser.rows = level.rows;
+        browser.index_series();
         browser.first_row = level.first_row;
         browser.first_card = level.first_card;
         browser.page = level.page;
@@ -2851,6 +3136,12 @@ impl State {
                 Ok(details) => detail.details = Some(details),
                 Err(_) => detail.failed = true,
             }
+            // A page read again may list fewer episodes than the row is scrolled to, or than
+            // is focused.
+            let last = detail.episodes().len().saturating_sub(1);
+            detail.first_episode = detail.first_episode.min(last);
+            detail.scroll_episode = detail.scroll_episode.min(last as f32);
+            self.reconcile_criterion_focus();
             self.dirty = true;
         }
     }
@@ -2982,10 +3273,12 @@ impl State {
             self.end_criterion_search();
             return;
         }
+        // TMDB's catalog is films only, so the Channel's own rows supply the series; without
+        // a catalog those rows are all search has, films included.
         let films = if browser.catalog.is_empty() {
             search(&browser.query, &index_rows(browser.channel_rows()))
         } else {
-            search(&browser.query, &browser.catalog)
+            search_all(&browser.query, &[&browser.catalog, &browser.series])
         };
         let language = self.preferences.language;
         // A row of films by title, then a row for each director and actor found.

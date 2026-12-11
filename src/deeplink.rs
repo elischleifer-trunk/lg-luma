@@ -88,12 +88,20 @@ pub fn launch(service: &str, link: &str) -> Option<Launch> {
             })
         }
         // Luma's own Criterion player (`criterion/`) opens `target`; `?play=1` is the Channel's
-        // own link for starting a film rather than showing its page.
+        // own link for starting a film rather than showing its page. An episode has no page of
+        // its own: it plays on its series', named by `mediaId` as the Channel's own episode
+        // cards name it, and without one the Channel starts the series' first episode.
         // A film the Criterion screen could not find a page for opens the Channel's search.
         "criterion" => {
             let page = path.split(['?', '#']).next().unwrap_or(path);
             let target = if page.starts_with("/films/") {
                 format!("{}{page}?play=1", crate::criterion::ORIGIN)
+            } else if page.starts_with("/series/") {
+                let origin = crate::criterion::ORIGIN;
+                match query_value(path, "mediaId").filter(|id| crate::criterion::valid_id(id)) {
+                    Some(media) => format!("{origin}{page}?play=1&mediaId={media}"),
+                    None => format!("{origin}{page}?play=1"),
+                }
             } else if page == "/search" && path.starts_with("/search?q=") && !path.contains('#') {
                 format!("{}{path}", crate::criterion::ORIGIN)
             } else {
@@ -478,6 +486,31 @@ mod tests {
             json!({"target": search})
         );
         assert!(launch("criterion", "https://evil.example/films/oZkRW7X1/laura").is_none());
+    }
+
+    #[test]
+    fn criterion_series_open_playing_an_episode() {
+        let series = "https://www.criterionchannel.com/series/u6s4Vv2S/the-prisoner";
+        // The episode the Criterion screen chose, as the Channel's own cards name it.
+        assert_eq!(
+            launch("criterion", &format!("{series}?play=1&mediaId=VeqHdsCt"))
+                .unwrap()
+                .params,
+            json!({"target": format!("{series}?play=1&mediaId=VeqHdsCt")})
+        );
+        // No episode, or one that is no ID of the Channel's: the series' own first.
+        for link in [
+            series.to_owned(),
+            format!("{series}?play=1"),
+            format!("{series}?play=1&mediaId=../../evil"),
+        ] {
+            assert_eq!(
+                launch("criterion", &link).unwrap().params,
+                json!({"target": format!("{series}?play=1")}),
+                "{link}"
+            );
+        }
+        assert!(launch("criterion", "https://evil.example/series/u6s4Vv2S/x").is_none());
     }
 
     #[test]

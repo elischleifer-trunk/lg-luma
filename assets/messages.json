@@ -4184,6 +4184,21 @@
     "nl": "Geen films op Criterion Channel voor ‘{query}’",
     "sv": "Inga filmer på Criterion Channel matchar ”{query}”"
   },
+  "criterionEpisodes": {
+    "zh-tw": "劇集",
+    "en": "Episodes",
+    "de": "Folgen",
+    "es": "Episodios",
+    "zh": "剧集",
+    "pt": "Episódios",
+    "it": "Episodi",
+    "ru": "Серии",
+    "pl": "Odcinki",
+    "fr": "Épisodes",
+    "vi": "Tập phim",
+    "nl": "Afleveringen",
+    "sv": "Avsnitt"
+  },
   "play": {
     "zh-tw": "播放",
     "en": "Play",

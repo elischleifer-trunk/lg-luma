@@ -127,6 +127,8 @@ pub enum Target {
     CriterionRetry,
     /// Play on a film's detail page.
     CriterionPlay,
+    /// An episode on a series' detail page, by its place in the series' episodes.
+    CriterionEpisode(usize),
     /// The Criterion screen's search field, in its header.
     CriterionSearch,
 }

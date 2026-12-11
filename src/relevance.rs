@@ -638,6 +638,12 @@ impl Words {
     pub fn is_empty(&self) -> bool {
         self.words.is_empty()
     }
+
+    /// How many words it holds: two texts of the same length are the same text, once
+    /// accents, punctuation and spacing are taken out.
+    pub fn len(&self) -> usize {
+        self.words.len()
+    }
 }
 
 /// How a title matches the query; lower is better.

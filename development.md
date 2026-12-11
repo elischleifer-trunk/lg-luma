@@ -700,8 +700,16 @@ or allowed to replace a longer copy. The worker also splits titles into words
 (`relevance::Words`), so the SDL thread only matches; a visit within a day of a fresh copy
 asks for none. Matching uses the Search tab's tiers (`relevance::match_words`) on the title
 and original title, with a word begun mid-title ("umbr" in _The Umbrellas of Cherbourg_)
-above text inside a word, then TMDB popularity, capped at `RESULT_LIMIT`. Without a TMDB
-token the films in the rows are searched instead.
+above text inside a word, then a title named in full before longer ones that begin with it,
+then TMDB popularity, capped at `RESULT_LIMIT`. Without a TMDB token the films in the rows are
+searched instead.
+
+TMDB's `discover/movie` lists no series, so the series on the Channel's own rows are a second
+index (`Browser::series`, rebuilt whenever those rows change) searched beside the catalog
+(`search_all`). They carry no popularity, which is why a title named in full outranks
+popularity: _The Prisoner_ would otherwise follow every TMDB-listed film whose name begins
+with it. A search covers only the series the rows hold, so a series on no row is found by
+browsing to it.
 
 Directors and actors are searched the same way, from a second local index
 (`criterion::people`, `search_people`). TMDB's discover pages carry no credits, so after the
@@ -725,6 +733,28 @@ are scrolled and focused. The Channel's rows wait in `Browser::channel` with the
 focus; new rows from the worker update that copy. Like renaming a camera, the keyboard takes the screen's overlay
 (`Browser::typing` holds the screen's Back target) and the screen stays drawn behind it, so on
 the TV the results show above LG's keyboard as they change.
+
+## Criterion series
+
+Series are cards like films (`Kind::Series`, `/series/<id>/<slug>`), with the same artwork by
+ID and the same detail page. Their page is read like a film's (`parse_series`): the same
+structured data and synopsis, plus the episode cards of its `_episodeList`, each carrying its
+video ID as `data-mediaid` and titled as the Channel titles it ("S1 E1 · Arrival") with how
+long it runs. Parsing stops at the first card of that list without an episode title, which is
+where another tab's cards begin ("Categories", "Watch More"). What the Channel writes under
+the name is its year and how many episodes it holds ("17 Episodes"), which takes `length`'s
+place; the episodes themselves are kept with the rest of its details, so a page read once
+opens from disk (`criterion:details:<id>`, a week).
+
+Episodes have no page of their own on the Channel: each plays on its series' page, which the
+Channel starts it on with the parameters its own cards use (`episode_link`:
+`?play=1&mediaId=<id>`). The detail page lists them in a row under **Play**
+(`Target::CriterionEpisode`, `EPISODES_VISIBLE` at a time, Down from Play and Up back), their
+stills loaded like any card's (`Shape::Wide`, `Browser::nearby`). Play starts the first
+episode, or the series' own page when its page has not been read. `deeplink` keeps a valid
+`mediaId` and drops anything else, `platform` waits for the player's Play button on a series'
+page as on a film's, and the player covers the Channel's pages while either loads
+(`playsFilm`).
 
 ## Criterion player sign-in
 
