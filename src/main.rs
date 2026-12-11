@@ -809,13 +809,11 @@ fn run() -> Result<(), String> {
     let streaming_search = streaming_search::Service::new(
         keys_path.clone(),
         search_cache::DiskCache::beside(&preferences_path),
+        search_cache::DiskCache::criterion_beside(&preferences_path),
     );
     let posters = posters::Service::new(search_cache::DiskCache::posters_beside(&preferences_path));
     let criterion_catalog = criterion::Service::new(
-        search_cache::DiskCache::new(
-            preferences_path.with_file_name("criterion-cache"),
-            8 * 1024 * 1024,
-        ),
+        search_cache::DiskCache::criterion_beside(&preferences_path),
         Some(keys_path.clone()),
     );
     let criterion_images = posters::Service::new(search_cache::DiskCache::new(
@@ -2144,6 +2142,12 @@ fn run() -> Result<(), String> {
         }
         if let Some(link) = state.criterion_page_request() {
             criterion_catalog.open(&link);
+        }
+        if let Some(query) = state.criterion_find_request() {
+            criterion_catalog.find(&query);
+        }
+        for found in criterion_catalog.searched.try_iter() {
+            state.accept_criterion_found(found);
         }
         for page in criterion_catalog.paged.try_iter() {
             state.accept_criterion_page(page);

@@ -30,6 +30,10 @@ const CACHE_QUERIES: usize = 32;
 /// keeps where a show streams (`search_cache::ttl::STREAMING`), as Luma runs for days.
 pub const CACHE_AGE: Duration = Duration::from_secs(12 * 3600);
 
+/// Movie of the Night's ID for the Criterion Channel, which Luma also gives the options it
+/// adds from the Channel's own search.
+pub const CRITERION: &str = "criterion";
+
 /// Movie of the Night service IDs and the curated brand whose TV app plays them.
 const SERVICE_BRANDS: &[(&str, &str)] = &[
     ("netflix", "netflix"),
@@ -46,6 +50,9 @@ const SERVICE_BRANDS: &[(&str, &str)] = &[
     ("itvx", "itvx"),
     ("all4", "channel-4"),
     ("plex", "plex"),
+    // The Channel has no LG app: its titles play in Luma's own Criterion screen, which Luma
+    // lists among the TV's apps (`criterion::APP`).
+    (CRITERION, "criterion"),
 ];
 
 /// Release year for movies, first air year for series.

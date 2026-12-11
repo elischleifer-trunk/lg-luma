@@ -2720,6 +2720,24 @@ impl State {
             self.notify(self.preferences.language.t("titleNotOnApps"));
             return vec![];
         };
+        // The Criterion Channel has no LG app: Luma plays it itself, so its titles open on
+        // the Criterion screen's own page for them rather than through a launch request.
+        if pick.app_id == crate::criterion::APP {
+            let film = crate::criterion::linked(
+                &pick.link,
+                &result.show.title,
+                &crate::streaming::year(&result.show)
+                    .map(|year| year.to_string())
+                    .unwrap_or_default(),
+            );
+            return match film {
+                Some(film) => {
+                    self.open_criterion_title(film);
+                    vec![]
+                }
+                None => vec![Effect::Launch(crate::criterion::APP.into())],
+            };
+        }
         vec![Effect::LaunchTitle {
             app: pick.app_id.clone(),
             service: pick.service_id.clone(),
