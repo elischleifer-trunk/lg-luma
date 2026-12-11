@@ -423,6 +423,11 @@ fn tokens(text: &str) -> Vec<(String, String)> {
     let mut tokens = Vec::new();
     let (mut folded, mut written) = (String::new(), String::new());
     for c in text.to_lowercase().chars() {
+        // A combining mark belongs to the letter before it and never breaks a word:
+        // lowercasing Turkish "İ" leaves one, so "ilker" must still find İlker Çatak.
+        if matches!(c, '\u{300}'..='\u{36f}') {
+            continue;
+        }
         match fold(c) {
             Some(plain) => {
                 folded.push(plain);
