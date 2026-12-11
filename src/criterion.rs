@@ -2442,11 +2442,13 @@ impl Browser {
         self.channel.is_some()
     }
 
-    /// The Channel's own rows, whether on screen or put aside for search results.
+    /// The Channel's own rows, wherever they are: on screen, put aside for search results, or
+    /// under a page opened from them, which has rows of its own.
     fn channel_rows(&self) -> &[Row] {
-        self.channel
-            .as_ref()
-            .map_or(&self.rows, |channel| &channel.rows)
+        if let Some(channel) = &self.channel {
+            return &channel.rows;
+        }
+        self.below.first().map_or(&self.rows, |home| &home.rows)
     }
 
     /// Indexes the series on the Channel's rows for search, after the rows change.
@@ -2707,6 +2709,7 @@ impl State {
                 home.first_row = 0;
                 home.focus = Target::Film(0, 0);
                 home.rows = rows;
+                browser.index_series();
             }
             return;
         }
@@ -3051,7 +3054,6 @@ impl State {
             return false;
         };
         browser.rows = level.rows;
-        browser.index_series();
         browser.first_row = level.first_row;
         browser.first_card = level.first_card;
         browser.page = level.page;

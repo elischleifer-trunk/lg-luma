@@ -2325,6 +2325,72 @@ fn search_finds_the_channels_series_though_the_catalog_lists_none() {
 }
 
 #[test]
+fn search_keeps_to_the_channels_series_while_a_page_is_open_and_after_it() {
+    // Home has The Prisoner among its films, and a collection card to open.
+    let mut home = rows_with_a_series(&[2, 2]);
+    home[1].films[0] = page_card("coll0001", "Directed by Someone");
+    let mut state = opened(&[2, 2]);
+    state.accept_criterion(Reply {
+        rows: Ok(home.clone()),
+        stale: false,
+    });
+    state.accept_criterion_catalog(indexing(Vec::new(), true));
+
+    // The collection's own rows carry a different series.
+    state.criterion_direction(Direction::Down);
+    assert!(state.criterion_activate().is_empty());
+    let link = state.criterion_page_request().unwrap();
+    let mut page = listing(&[2]);
+    page.rows[0].films.push(Film {
+        id: "pageSer1".into(),
+        title: "The Prisoner of the Page".into(),
+        ..prisoner()
+    });
+    state.accept_criterion_page((link, Ok(page)));
+
+    let series = |state: &State| -> Vec<String> {
+        state
+            .criterion
+            .rows
+            .first()
+            .map(|row| row.films.iter().map(|film| film.title.clone()).collect())
+            .unwrap_or_default()
+    };
+    state.criterion.query = "the prisoner".into();
+    state.criterion_search_changed();
+    assert_eq!(
+        series(&state),
+        ["The Prisoner"],
+        "a page's series are not the Channel's"
+    );
+
+    // New rows for the Channel arrive under the open page: search follows them.
+    state.criterion.query.clear();
+    state.end_criterion_search();
+    let mut later = home.clone();
+    later[0].films[2] = Film {
+        id: "laterSer".into(),
+        title: "The Prisoner of Later".into(),
+        ..prisoner()
+    };
+    state.accept_criterion(Reply {
+        rows: Ok(later),
+        stale: false,
+    });
+    state.criterion.query = "the prisoner".into();
+    state.criterion_search_changed();
+    assert_eq!(series(&state), ["The Prisoner of Later"]);
+
+    // And Back to them leaves search where it was.
+    state.criterion.query.clear();
+    state.end_criterion_search();
+    assert!(state.criterion_back().is_empty());
+    state.criterion.query = "the prisoner".into();
+    state.criterion_search_changed();
+    assert_eq!(series(&state), ["The Prisoner of Later"]);
+}
+
+#[test]
 fn a_series_detail_page_lays_out_its_episodes_on_screen() {
     let mut state = opened(&[2]);
     state.accept_criterion(Reply {
