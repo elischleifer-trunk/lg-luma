@@ -331,7 +331,8 @@ signing in:
   films.
 - Series among the films, such as _The Prisoner_, _Shoah_ and _Neon Genesis Evangelion_. OK
   opens the series' page, which lists its episodes as the Channel titles them ("S1 E1 ·
-  Arrival") with how long each runs. OK on one plays it; **Play** starts the first.
+  Arrival") with how long each runs. OK on one opens it in the Channel's player, as **Play**
+  does with the first.
 
 Extras and trailers are not listed. If the Channel's pages cannot be read and a TMDB
 token is stored, the rows are TMDB's instead: Popular, Top Rated, Recently Released and a row
