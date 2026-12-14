@@ -33,11 +33,18 @@
 //! Assistant):
 //! - TMDB lists the Channel's whole catalog by its watch-provider data, for search. When the
 //!   Channel's pages cannot be read, it also gives the rows: Popular, Top Rated, Recently
-//!   Released and a row per genre. It lists films only: the series search finds are the ones
-//!   on the Channel's own rows.
+//!   Released and a row per genre. It lists films only, and only part of those: its
+//!   watch-provider data gives four Criterion series in all.
 //! - Movie of the Night, whose quota is small, is asked only when a film TMDB listed is chosen,
 //!   for the film's page on the Channel. Links are kept for a month. Without one, the player
 //!   opens the Channel's search for the title.
+//!
+//! Neither knows the Channel's catalogue in full, and its own pages link only part of it: a
+//! series such as *The Prisoner* is on no row, category or collection, though the Channel
+//! carries it. So search also asks the Channel's own search once typing pauses
+//! ([`parse_found`], `/api/search`, the request its web client makes), and searches what it
+//! answers beside the rows and the catalog. The reply is kept for an hour (`FOUND_FRESH`),
+//! under a key the Search tab shares, so one request serves both screens.
 //!
 //! OK on a film opens its detail page. Its details come from the film's Channel page
 //! (schema.org data and the synopsis) when that is known, else from TMDB; Play opens the player.
@@ -71,6 +78,9 @@ const PAGE_LIMIT: u64 = 6 * 1024 * 1024;
 const FRESH: Duration = Duration::from_secs(12 * 3600);
 /// After that, it still fills the screen while a new copy loads, or when the Channel is away.
 const STALE: Duration = Duration::from_secs(30 * 24 * 3600);
+/// The Channel's search, kept briefly: what it carries changes with its licences, and a
+/// query typed again within the hour is the same search.
+pub const FOUND_FRESH: Duration = Duration::from_secs(3600);
 const CACHE_KEY: &str = "criterion:rows";
 /// A film's page on the Channel, found with Movie of the Night, rarely changes.
 const LINK_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
@@ -81,6 +91,8 @@ const TMDB_IMAGES: &str = "https://image.tmdb.org/t/p/w780";
 const TMDB_HERO: &str = "https://image.tmdb.org/t/p/w1280";
 /// The Channel's video host. Its older `cdn.jwplayer.com/v2` address now redirects here, and
 /// images are fetched without following redirects.
+/// Luma names itself, as its other requests to the Channel do.
+const AGENT: &str = "Mozilla/5.0 (Web0S; Linux) LumaNative";
 const JW_IMAGES: &str = "https://img.jwplayer.com/v1/media";
 const JW_IMAGES_OLD: &str = "https://cdn.jwplayer.com/v2/media";
 /// The detail page's backdrop, decoded at most this size and stretched to the screen.
@@ -95,6 +107,17 @@ const COLLECTION_LIMIT: usize = 40;
 const FILM_LIMIT: usize = 100;
 /// Episodes kept from a series' page: more than the longest series the Channel carries.
 const EPISODE_LIMIT: usize = 200;
+/// Results of the Channel's own search read, and kept: a query matches loosely ("the
+/// prisoner" matches every "the ... the ..."), so the Channel's order is trusted and the
+/// tail dropped.
+const FOUND_READ: usize = 200;
+/// Typing pauses this long before the Channel is asked, and a query shorter than this many
+/// characters is not asked at all: the rows and the catalog answer those on their own.
+const FOUND_DEBOUNCE: Duration = Duration::from_millis(400);
+const FOUND_MIN: usize = 3;
+/// Answers from the Channel kept for this visit, oldest dropped first.
+const FOUND_KEPT: usize = 8;
+const FOUND_LIMIT: usize = 40;
 /// Episode cards on screen at once on a series' detail page.
 pub const EPISODES_VISIBLE: usize = 5;
 const CATALOG_KEY: &str = "criterion:catalog";
@@ -524,6 +547,64 @@ fn own_image(html: &str, width: u32) -> Option<String> {
     } else {
         url.to_owned()
     })
+}
+
+/// The Channel's own search for a query, as cards. The Channel indexes its whole catalog,
+/// which its pages link only a part of: a series such as *The Prisoner* is on none of the
+/// rows, categories or collections, so only this finds it. Supplements (extras and trailers)
+/// carry a `/supplements/` link, which [`watch_link`] drops, as the rows do.
+pub fn parse_found(body: &str) -> Result<Vec<Film>, String> {
+    let reply: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("The Criterion Channel's search: {e}"))?;
+    let items = reply
+        .get("playlist")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("The Criterion Channel's search had no results list")?;
+    let mut films = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items.iter().take(FOUND_READ) {
+        let Some((link, id, kind)) = item
+            .get("deeplink")
+            .and_then(|l| l.as_str())
+            .and_then(watch_link)
+        else {
+            continue;
+        };
+        let title = item
+            .get("title")
+            .and_then(|t| t.as_str())
+            .unwrap_or_default();
+        if title.is_empty() || !seen.insert(id.to_owned()) {
+            continue;
+        }
+        films.push(Film {
+            id: id.into(),
+            title: title.to_owned(),
+            // "1967-01-01" for a series the Channel dates by its first year.
+            year: item
+                .get("release_date")
+                .and_then(|d| d.as_str())
+                .filter(|date| date.len() >= 4 && date[..4].bytes().all(|b| b.is_ascii_digit()))
+                .map(|date| date[..4].to_owned())
+                .unwrap_or_default(),
+            length: String::new(),
+            link: Some(link),
+            tmdb: None,
+            image: format!(
+                "{JW_IMAGES}/{id}/images/regalia_16x9.webp?fallback=default_16x9&width=480"
+            ),
+            kind,
+        });
+        if films.len() == FOUND_LIMIT {
+            break;
+        }
+    }
+    Ok(films)
+}
+
+/// The Channel's search for a query, as the Channel's own client asks it.
+pub fn found_url(query: &str) -> String {
+    format!("{ORIGIN}/api/search?q={}", encoded(query))
 }
 
 /// The cards of a list, each once, in page order.
@@ -1420,6 +1501,7 @@ fn tier(query: &Words, title: &Words) -> u8 {
 
 /// Films whose title (or original title) matches `query`, best first by [`tier`], then the
 /// most popular. Accents, punctuation and spacing do not matter.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn search(query: &str, films: &[Indexed]) -> Vec<Film> {
     search_all(query, &[films])
 }
@@ -1455,11 +1537,46 @@ pub fn search_all(query: &str, indexes: &[&[Indexed]]) -> Vec<Film> {
             .then(a.3.cmp(&b.3))
             .then(a.4.cmp(&b.4))
     });
-    found
-        .into_iter()
-        .take(RESULT_LIMIT)
-        .map(|(_, _, _, which, index)| indexes[which][index].listed.film.clone())
-        .collect()
+    // One title can reach search from more than one index: a series on the rows is also in
+    // the Channel's answer under the same ID, and a catalog film's copy on the Channel
+    // carries a different ID but the same name and year. Keep the first of each, upgraded
+    // to whichever copy already knows its page on the Channel.
+    let mut films: Vec<Film> = Vec::new();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for (_, _, _, which, index) in found {
+        let film = &indexes[which][index].listed.film;
+        let name = format!(
+            "{}\u{1}{:?}",
+            crate::streaming::normalize(&film.title),
+            film.kind
+        );
+        // Two films of one name are two films (*Solaris* was made twice), unless one of the
+        // copies says nothing about when it was made.
+        let same_year =
+            |kept: &Film| kept.year.is_empty() || film.year.is_empty() || kept.year == film.year;
+        let at = by_id.get(&film.id).copied().or_else(|| {
+            let known = by_name.get(&name)?;
+            known.iter().copied().find(|&at| same_year(&films[at]))
+        });
+        match at {
+            Some(at) => {
+                // Keep the copy that already knows its page on the Channel.
+                if films[at].link.is_none() && film.link.is_some() {
+                    films[at] = film.clone();
+                }
+            }
+            None => {
+                by_id.insert(film.id.clone(), films.len());
+                by_name.entry(name).or_default().push(films.len());
+                films.push(film.clone());
+                if films.len() >= RESULT_LIMIT {
+                    break;
+                }
+            }
+        }
+    }
+    films
 }
 
 // ---- People ---------------------------------------------------------------------------------
@@ -1593,17 +1710,62 @@ pub fn criterion_link(show: &crate::motn_api::Show) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Connections to the Channel, as every Luma request to it is made: bounded, no redirects
+/// and no proxy, so a stalled reply cannot hold a worker up (agents.md).
+pub fn channel_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(20)))
+        .max_redirects(0)
+        .proxy(None)
+        .http_status_as_error(false)
+        .build()
+        .new_agent()
+}
+
+/// The Channel's own search, for the Search tab: one request for the query the viewer typed,
+/// the same the Criterion screen makes. Callers keep the reply (`criterion:found:<query>`).
+pub fn channel_find(agent: &ureq::Agent, query: &str) -> Result<Vec<Film>, String> {
+    parse_found(&fetch_json(agent, &found_url(query))?)
+}
+
+/// Where a query's Channel results are kept, shared by the Criterion screen and the Search
+/// tab so one search serves both.
+pub fn found_key(query: &str) -> String {
+    format!("criterion:found:{}", query.to_lowercase())
+}
+
+/// A card for a title whose Channel page is known: what the Search tab hands the Criterion
+/// screen when it offers the Channel. None when the link is not a film's or a series'.
+pub fn linked(link: &str, title: &str, year: &str) -> Option<Film> {
+    let (link, id, kind) = watch_link(link)?;
+    Some(Film {
+        id: id.into(),
+        title: title.to_owned(),
+        year: year.to_owned(),
+        length: String::new(),
+        link: Some(link),
+        tmdb: None,
+        image: format!("{JW_IMAGES}/{id}/images/regalia_16x9.webp?fallback=default_16x9&width=480"),
+        kind,
+    })
+}
+
 /// The Channel's search for a title, when its page is not known.
 pub fn search_link(title: &str) -> String {
-    let mut query = String::new();
-    for byte in title.bytes() {
+    format!("{ORIGIN}/search?q={}", encoded(title))
+}
+
+/// `text` for a URL's query, every byte but the unreserved ones escaped.
+fn encoded(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            query.push(byte as char);
+            out.push(byte as char);
         } else {
-            query.push_str(&format!("%{byte:02X}"));
+            out.push_str(&format!("%{byte:02X}"));
         }
     }
-    format!("{ORIGIN}/search?q={query}")
+    out
 }
 
 // ---- Catalog worker -------------------------------------------------------------------------
@@ -1624,6 +1786,9 @@ pub type Described = (String, Result<Details, String>);
 /// A page of the Channel, for the address asked about.
 pub type Paged = (String, Result<Listing, String>);
 
+/// A query and what the Channel's search answered for it.
+pub type Found = (String, Result<Vec<Film>, String>);
+
 enum Request {
     Link {
         id: String,
@@ -1637,6 +1802,7 @@ enum Request {
 pub struct Service {
     sender: mpsc::Sender<Request>,
     rows: mpsc::Sender<()>,
+    finds: mpsc::Sender<String>,
     catalog: mpsc::Sender<()>,
     pub receiver: mpsc::Receiver<Reply>,
     /// The whole catalog for search; empty when it cannot be had.
@@ -1646,6 +1812,7 @@ pub struct Service {
     pub resolved: mpsc::Receiver<Resolved>,
     pub described: mpsc::Receiver<Described>,
     pub paged: mpsc::Receiver<Paged>,
+    pub searched: mpsc::Receiver<Found>,
 }
 
 /// Reads one film's credits by TMDB's ID.
@@ -1669,6 +1836,10 @@ pub trait Source: Send + Sync + 'static {
     /// A collection's, category's or browse page's rows.
     fn page(&self, _link: &str) -> Result<Listing, String> {
         Err("No pages".into())
+    }
+    /// What the Channel's own search finds for a query.
+    fn find(&self, _query: &str) -> Result<Vec<Film>, String> {
+        Err("No search".into())
     }
 }
 
@@ -1788,6 +1959,10 @@ impl Source for Network {
     fn page(&self, link: &str) -> Result<Listing, String> {
         self.read_page(link)
     }
+
+    fn find(&self, query: &str) -> Result<Vec<Film>, String> {
+        parse_found(&fetch_json(&self.agent, &found_url(query))?)
+    }
 }
 
 impl Network {
@@ -1807,13 +1982,7 @@ impl Network {
 impl Service {
     /// `keys`: where Luma keeps its search keys (`streaming_keys::path`).
     pub fn new(cache: DiskCache, keys: Option<PathBuf>) -> Self {
-        let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(20)))
-            .max_redirects(0)
-            .proxy(None)
-            .http_status_as_error(false)
-            .build()
-            .new_agent();
+        let agent = channel_agent();
         Self::with_source(cache, Network { keys, agent })
     }
 
@@ -1824,6 +1993,8 @@ impl Service {
         let (links, resolved) = mpsc::channel();
         let (descriptions, described) = mpsc::channel();
         let (pages, paged) = mpsc::channel();
+        let (finds, find_requests) = mpsc::channel::<String>();
+        let (searches, searched) = mpsc::channel();
         // The catalog takes a minute to read on the TV: its own thread, so Play is not kept
         // waiting behind it.
         let (catalog, catalog_requests) = mpsc::channel::<()>();
@@ -1883,6 +2054,21 @@ impl Service {
                 }
             });
         }
+        // The Channel's own search is asked on its own thread, so a film's page and Play are
+        // not kept waiting behind it. Typing queues little: a query is asked once a visit,
+        // and only after a pause in typing.
+        {
+            let (source, cache) = (source.clone(), cache.clone());
+            std::thread::spawn(move || {
+                while let Ok(query) = find_requests.recv() {
+                    let films =
+                        channel_search(&cache, &|q| source.find(q), &query, SystemTime::now());
+                    if searches.send((query, films)).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
         std::thread::spawn(move || {
             while let Ok(request) = requests.recv() {
                 match request {
@@ -1910,6 +2096,7 @@ impl Service {
         Self {
             sender,
             rows,
+            finds,
             catalog,
             receiver,
             indexed,
@@ -1917,6 +2104,7 @@ impl Service {
             resolved,
             described,
             paged,
+            searched,
         }
     }
 
@@ -1943,6 +2131,11 @@ impl Service {
                 title: film.title.clone(),
             });
         }
+    }
+
+    /// Asks the Channel's own search for a query; the answer arrives on `searched`.
+    pub fn find(&self, query: &str) {
+        let _ = self.finds.send(query.to_owned());
     }
 
     /// Asks for a film's details; the answer arrives on `described`.
@@ -2013,6 +2206,32 @@ fn page(
         Err(error) => {
             crate::telemetry::log_warn!("criterion", "{error}");
             cache.get::<Listing>(&key, STALE, now).ok_or(error)
+        }
+    }
+}
+
+/// What the Channel's search finds, from disk when it was asked lately. A query the user is
+/// still typing becomes several, so the cache keeps every one; a stale copy beats nothing when
+/// the Channel cannot be reached. The Criterion screen and the Search tab both come here, and
+/// share the cache, so one request serves both.
+pub fn channel_search(
+    cache: &DiskCache,
+    ask: &dyn Fn(&str) -> Result<Vec<Film>, String>,
+    query: &str,
+    now: SystemTime,
+) -> Result<Vec<Film>, String> {
+    let key = found_key(query);
+    if let Some(films) = cache.get::<Vec<Film>>(&key, FOUND_FRESH, now) {
+        return Ok(films);
+    }
+    match ask(query) {
+        Ok(films) => {
+            cache.put(&key, &films, now);
+            Ok(films)
+        }
+        Err(error) => {
+            crate::telemetry::log_warn!("criterion", "{error}");
+            cache.get::<Vec<Film>>(&key, STALE, now).ok_or(error)
         }
     }
 }
@@ -2246,13 +2465,29 @@ fn load_people<'a>(
     }
 }
 
+/// The Channel's search, which answers JSON. One request per search the viewer asks for,
+/// the same one the Channel's own client makes; the reply is cached (`FOUND_FRESH`).
+fn fetch_json(agent: &ureq::Agent, url: &str) -> Result<String, String> {
+    read(
+        agent
+            .get(url)
+            .header("User-Agent", AGENT)
+            .header("Accept", "application/json"),
+    )
+}
+
 fn fetch(agent: &ureq::Agent, url: &str) -> Result<String, String> {
-    let mut response = agent
-        .get(url)
-        .header("User-Agent", "Mozilla/5.0 (Web0S; Linux) LumaNative")
-        .header("Accept", "text/html")
-        .call()
-        .map_err(|e| e.to_string())?;
+    read(
+        agent
+            .get(url)
+            .header("User-Agent", AGENT)
+            .header("Accept", "text/html"),
+    )
+}
+
+/// A bounded reply, or why it could not be had.
+fn read(request: ureq::RequestBuilder<ureq::typestate::WithoutBody>) -> Result<String, String> {
+    let mut response = request.call().map_err(|e| e.to_string())?;
     let status = response.status().as_u16();
     if status != 200 {
         return Err(format!("The Criterion Channel answered HTTP {status}"));
@@ -2322,6 +2557,16 @@ pub struct Browser {
     pub catalog: Vec<Indexed>,
     /// The series on the Channel's rows, for search: TMDB's catalog lists none.
     series: Vec<Indexed>,
+    /// What the Channel's own search answered, by the query asked, newest last. The rows and
+    /// TMDB between them miss titles the Channel carries (a series on none of its rows, a
+    /// film TMDB's provider data does not place here), which only its search knows. Every
+    /// answer of this visit is searched, not just the latest, so a query typed again is
+    /// answered from here rather than asked for twice.
+    found: Vec<(String, Vec<Indexed>)>,
+    /// When the query last changed, so the Channel is asked once typing pauses.
+    typed_at: Option<Instant>,
+    /// Queries asked of the Channel and not yet answered.
+    asking: HashSet<String>,
     /// Where each catalog film is in `catalog`, by TMDB's ID.
     by_tmdb: HashMap<u64, usize>,
     /// The Channel's directors and actors, for search; empty until their credits are read.
@@ -2449,6 +2694,12 @@ impl Browser {
             return &channel.rows;
         }
         self.below.first().map_or(&self.rows, |home| &home.rows)
+    }
+
+    /// Whether the Channel has already answered this query, or is about to.
+    fn answered(&self, query: &str) -> bool {
+        let query = query.trim().to_lowercase();
+        self.asking.contains(&query) || self.found.iter().any(|(asked, _)| *asked == query)
     }
 
     /// Indexes the series on the Channel's rows for search, after the rows change.
@@ -2979,6 +3230,13 @@ impl State {
             self.open_page(row, card, film);
             return;
         }
+        self.show_detail(film, row, card);
+    }
+
+    /// Opens one film's or series' detail page, wherever it was chosen: a card on the rows,
+    /// or a title the Search tab found on the Channel.
+    fn show_detail(&mut self, film: Film, row: usize, card: usize) {
+        let browser = &mut self.criterion;
         let details = browser.described.get(&film.id).cloned();
         // One request per film at a time: reopening a page still loading asks again for nothing.
         if details.is_none() && browser.describing.insert(film.id.clone()) {
@@ -3290,19 +3548,82 @@ impl State {
 
     /// The search text changed: its results replace the rows, or, once it is empty again,
     /// the Channel's rows come back as they were left.
+    /// Opens the Criterion screen on one title of the Channel's, as the Search tab's result
+    /// for it does: its detail page, with Play. The screen is left on the Channel's rows
+    /// behind it, so Back returns there rather than to an empty screen.
+    pub fn open_criterion_title(&mut self, film: Film) {
+        self.open_criterion();
+        self.criterion.query.clear();
+        self.end_criterion_search();
+        self.show_detail(film, 0, 0);
+        self.reconcile_criterion_focus();
+    }
+
+    /// What to ask the Channel's own search, once typing has paused. Each query is asked
+    /// once: deleting a letter and typing it again reads the reply already kept.
+    pub fn criterion_find_request(&mut self) -> Option<String> {
+        let now = crate::clock::now();
+        let browser = &mut self.criterion;
+        let query = browser.query.trim().to_owned();
+        if query.chars().count() < FOUND_MIN || browser.answered(&query) {
+            return None;
+        }
+        if now < browser.typed_at? + FOUND_DEBOUNCE {
+            return None;
+        }
+        browser.typed_at = None;
+        browser.asking.insert(query.to_lowercase()).then_some(query)
+    }
+
+    /// What the Channel's search answered. A reply for an older query is kept all the same:
+    /// its titles are searched again against what is typed now.
+    pub fn accept_criterion_found(&mut self, (query, films): Found) {
+        let browser = &mut self.criterion;
+        browser.asking.remove(&query.to_lowercase());
+        let Ok(films) = films else {
+            return;
+        };
+        let answer = index(films.into_iter().map(|film| Listed {
+            film,
+            original: String::new(),
+            popularity: 0.,
+        }));
+        let key = query.to_lowercase();
+        browser.found.retain(|(asked, _)| *asked != key);
+        browser.found.push((key, answer));
+        // A visit's answers are kept, not every one ever given.
+        if browser.found.len() > FOUND_KEPT {
+            browser.found.remove(0);
+        }
+        if !browser.query.trim().is_empty() {
+            self.criterion_search_changed();
+        }
+        self.dirty = true;
+    }
+
     pub(crate) fn criterion_search_changed(&mut self) {
         let browser = &mut self.criterion;
         if browser.query.trim().is_empty() {
             self.end_criterion_search();
             return;
         }
+        if !browser.answered(&browser.query) {
+            browser.typed_at = Some(crate::clock::now());
+        }
         // TMDB's catalog is films only, so the Channel's own rows supply the series; without
         // a catalog those rows are all search has, films included.
-        let films = if browser.catalog.is_empty() {
-            search(&browser.query, &index_rows(browser.channel_rows()))
-        } else {
-            search_all(&browser.query, &[&browser.catalog, &browser.series])
+        // The Channel's own search knows titles neither TMDB nor the rows do; it answers a
+        // moment later, so what is already here is searched meanwhile.
+        let rows = browser
+            .catalog
+            .is_empty()
+            .then(|| index_rows(browser.channel_rows()));
+        let mut indexes: Vec<&[Indexed]> = match &rows {
+            Some(rows) => vec![rows],
+            None => vec![&browser.catalog, &browser.series],
         };
+        indexes.extend(browser.found.iter().map(|(_, answer)| answer.as_slice()));
+        let films = search_all(&browser.query, &indexes);
         let language = self.preferences.language;
         // A row of films by title, then a row for each director and actor found.
         let mut rows = Vec::new();

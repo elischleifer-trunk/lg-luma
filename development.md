@@ -708,8 +708,41 @@ TMDB's `discover/movie` lists no series, so the series on the Channel's own rows
 index (`Browser::series`, rebuilt whenever those rows change) searched beside the catalog
 (`search_all`). They carry no popularity, which is why a title named in full outranks
 popularity: _The Prisoner_ would otherwise follow every TMDB-listed film whose name begins
-with it. A search covers only the series the rows hold, so a series on no row is found by
-browsing to it.
+with it.
+
+Those two indexes between them still miss much of the Channel. TMDB's watch-provider data
+lists four Criterion series in all, and Movie of the Night twenty-six; the Channel's own pages
+link only part of its catalogue, and nothing links _The Prisoner_ — not its home rows, nor any
+of its sixteen categories or sixty-four collections — though the Channel carries it. So once
+typing pauses (`FOUND_DEBOUNCE`, from `FOUND_MIN` characters) Luma asks the Channel's own
+search, `/api/search?q=`, the request its web client makes, and indexes what comes back
+(`parse_found`, `Browser::found`) as further indexes for `search_all`, which drops the
+duplicates the indexes share. Every answer of a visit is searched, not just the latest, so a
+query typed again is answered from what is already held; a query already asked or still
+unanswered is not asked twice (`Browser::answered`). Answers are kept for an hour
+(`FOUND_FRESH`) under `criterion:found:<query>` in `criterion-cache`, which the Search tab
+reads and writes too, so one request serves both. The Channel's search has its own worker
+thread, so a film's page and Play never queue behind it. The
+Channel matches loosely — "the prisoner" answers with _The Shop Around the Corner_ — so its
+answers are ranked again by Luma's own tiers rather than shown in its order. Supplements
+(extras, trailers) carry `/supplements/` links, which `watch_link` drops, as the rows do. The
+endpoint is undocumented and is not in the Channel's sitemap: when it fails, search falls back
+to the rows and the catalog, which is what Luma had before.
+
+## The Criterion Channel in the Search tab
+
+The Channel has no LG app, so Luma lists its own Criterion screen among the TV's apps
+(`criterion::APP`, pushed into `inventory.apps`) and maps Movie of the Night's `criterion`
+service to it (`streaming::SERVICE_BRANDS`). A result whose pick is that app does not become a
+launch request: `State::launch_title` opens the Criterion screen on the title's own page
+instead (`open_criterion_title`, `criterion::linked`), where Play works as it does for a card.
+
+Movie of the Night places few titles on the Channel, and misses ones it carries: _The
+Prisoner_ comes back as Prime, Tubi, Kanopy and Pluto, with no Criterion among them. So a
+search also asks the Channel what it has for the same query and adds a `criterion`
+subscription option to every show whose title matches, within a year either way
+(`streaming_search::offer_criterion`), before ranking. Without that, a title the Channel
+carries reads "Not on your TV's apps" with the Criterion screen a tap away.
 
 Directors and actors are searched the same way, from a second local index
 (`criterion::people`, `search_people`). TMDB's discover pages carry no credits, so after the

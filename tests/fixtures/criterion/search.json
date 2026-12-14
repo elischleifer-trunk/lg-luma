@@ -1,0 +1,45 @@
+{
+ "type_counts": {
+  "series": 1,
+  "supplement": 32,
+  "film": 67
+ },
+ "playlist": [
+  {
+   "mediaid": "u6s4Vv2S",
+   "title": "The Prisoner",
+   "title_sort": "Prisoner, The",
+   "release_date": "1967-01-01",
+   "contentType": "series",
+   "duration": 0,
+   "deeplink": "https://www.criterionchannel.com/series/u6s4Vv2S/the-prisoner"
+  },
+  {
+   "mediaid": "U7qY4Ybm",
+   "title": "THE MOTHER AND THE WHORE: The Restoration",
+   "title_sort": "MOTHER AND THE WHORE: The Restoration, THE",
+   "release_date": "2025-02-23",
+   "contentType": "supplement",
+   "duration": 1025,
+   "deeplink": "https://www.criterionchannel.com/supplements/U7qY4Ybm/the-mother-and-the-whore-the-restoration"
+  },
+  {
+   "mediaid": "heZPFVpH",
+   "title": "The Shop Around the Corner",
+   "title_sort": "shop around the corner",
+   "release_date": "1940-01-12",
+   "contentType": "film",
+   "duration": 5937,
+   "deeplink": "https://www.criterionchannel.com/films/heZPFVpH/the-shop-around-the-corner"
+  },
+  {
+   "mediaid": "DX8m5DBo",
+   "title": "The Falcon and the Snowman",
+   "title_sort": "falcon and the snowman",
+   "release_date": "1985-01-25",
+   "contentType": "film",
+   "duration": 7890,
+   "deeplink": "https://www.criterionchannel.com/films/DX8m5DBo/the-falcon-and-the-snowman"
+  }
+ ]
+}
