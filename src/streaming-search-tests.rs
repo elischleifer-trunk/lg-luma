@@ -10,6 +10,8 @@ struct Fixtures {
     no_tmdb: bool,
     /// A captured title search whose shows also answer lookups of one show.
     shows_from: Option<&'static str>,
+    /// What the Criterion Channel's own search answers, when Luma's screen is on.
+    channel: Option<Vec<crate::criterion::Film>>,
 }
 
 fn missing() -> Error {
@@ -56,6 +58,14 @@ fn slug(query: &str) -> String {
 }
 
 impl Source for Fixtures {
+    fn criterion(&self, query: &str) -> Option<Result<Vec<crate::criterion::Film>, String>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("criterion/{query}"));
+        self.channel.clone().map(Ok)
+    }
+
     fn search(&self, query: &str, _country: &str) -> Result<Vec<Show>, Error> {
         self.read("streaming", &format!("search-title-{}", slug(query)))
     }
@@ -622,4 +632,87 @@ fn a_longer_word_is_searched_only_when_far_better_known() {
     );
     // Punctuation ends the word.
     assert!(relevance::longer_words("kin.", &keywords("kin")).is_empty());
+}
+
+/// The Criterion Channel carries titles Movie of the Night does not place there: *The
+/// Prisoner* reads as Prime, Tubi and Kanopy, and TMDB's provider data lists four Criterion
+/// series in all. Luma asks the Channel itself, so its own screen is offered for them.
+#[test]
+fn the_criterion_channel_is_offered_for_a_title_movie_of_the_night_misses() {
+    let mut show = Show {
+        title: "The Prisoner".into(),
+        first_air_year: Some(1967),
+        ..prisoner_elsewhere()
+    };
+    let before = crate::streaming::pick(&show, "us", &criterion_installed());
+    assert_eq!(before.0, None, "none of the TV's apps carries it");
+
+    let source = Fixtures {
+        channel: Some(
+            crate::criterion::parse_found(include_str!("../tests/fixtures/criterion/search.json"))
+                .unwrap(),
+        ),
+        ..Default::default()
+    };
+    super::offer_criterion(
+        &source,
+        "the prisoner",
+        "us",
+        std::slice::from_mut(&mut show),
+    );
+
+    let (pick, _) = crate::streaming::pick(&show, "us", &criterion_installed());
+    let pick = pick.expect("the Channel carries it, so Luma's screen plays it");
+    assert_eq!(pick.service_id, "criterion");
+    assert_eq!(pick.app_id, crate::criterion::APP);
+    assert_eq!(pick.access, crate::streaming::Access::Included);
+    assert_eq!(
+        pick.link,
+        "https://www.criterionchannel.com/series/u6s4Vv2S/the-prisoner"
+    );
+}
+
+#[test]
+fn a_title_the_channel_does_not_carry_is_left_as_it_was() {
+    let mut show = Show {
+        title: "The Prisoner of Zenda".into(),
+        release_year: Some(1937),
+        ..prisoner_elsewhere()
+    };
+    let source = Fixtures {
+        channel: Some(
+            crate::criterion::parse_found(include_str!("../tests/fixtures/criterion/search.json"))
+                .unwrap(),
+        ),
+        ..Default::default()
+    };
+    super::offer_criterion(
+        &source,
+        "the prisoner",
+        "us",
+        std::slice::from_mut(&mut show),
+    );
+    assert_eq!(
+        crate::streaming::pick(&show, "us", &criterion_installed()).0,
+        None,
+        "a near name is not the same title"
+    );
+}
+
+/// Luma's Criterion screen among the TV's apps, as `State::streaming_services` lists it.
+fn criterion_installed() -> Services {
+    Services::new(&[crate::criterion::APP.into()], &[], &[])
+}
+
+/// A show on services the TV does not have, built from a captured reply so every field is
+/// as Movie of the Night sends it.
+fn prisoner_elsewhere() -> Show {
+    let shows: Vec<Show> = Fixtures::default()
+        .read("streaming", "search-title-amelie")
+        .expect("captured search");
+    let mut show = shows.into_iter().next().expect("a show");
+    show.streaming_options.clear();
+    show.release_year = None;
+    show.first_air_year = None;
+    show
 }
